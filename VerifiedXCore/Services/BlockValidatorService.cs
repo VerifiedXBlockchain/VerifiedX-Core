@@ -767,6 +767,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static async Task<bool> ApplyAndSettleAsync(Block block)
         {
+            // What this node's checks of arriving transactions keep of a vault ends once for all the block writes of it, not at each write.
+            using var vaultWrites = Bitcoin.Attestation.VaultFigureReads.ForABlocksWrites();
             var stateApplied = await ApplyStateAsync(block);
             if (!stateApplied)
             {
@@ -914,6 +916,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static async Task<bool> ValidateBlock(Block block, bool ignoreAdjSignatures, bool blockDownloads = false, bool validateOnly = false, bool updateCLI = false, bool skipCasterCheck = false, string? source = null)
         {
+            if (block == null || GenesisRules.Refusal(block) != null) return false;
             // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
             // opens its own): every node judges a block's reads alike.
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
@@ -955,6 +958,7 @@ namespace VerifiedXCore.Services
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
+            using var pendingTransfers = new ReserveTransactions.BlockReads();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
@@ -2543,12 +2547,14 @@ namespace VerifiedXCore.Services
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
+            using var pendingTransfers = new ReserveTransactions.BlockReads();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
+            if (GenesisRules.Refusal(block) != null) return false;
             if (Globals.DatabaseCorruptionDetected) return result; // a node whose block store misses blocks produces none (ValidateBlockOnce)
 
             if (block.Height != 0)

@@ -290,6 +290,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (part.State != VaultWithdrawalState.Pinned || !HasRoomForPayment(part)) continue;
                 var newest = part.Pins.LastOrDefault(p => !p.Dead);
                 if (newest == null || (newest.FeeRate > 0 ? newest.FeeRate : part.FeeRate) >= rate) continue;
+                if (vfxHeight >= Globals.ExitFeeWorkHeight
+                    && !BtcCanonicalWithdrawal.CanPayAtLeast(PayableSats(part), rate, newest.Inputs.Count, part.MinPayoutShareSats)) continue;
                 var replacement = RaisedTo(part, rate, newest, out var why, db);
                 if (replacement == null)
                 {

@@ -127,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// before each is: the least recently used are let go first. With <see cref="MaxBytes"/> and the views of one destination at a time
         /// it bounds what matching holds of kept payments in a block. A vault whose payments alone are more is read for each ask.
         /// </summary>
-        public const long BlockMaxBytes = 96L << 20;
+        public const long BlockMaxBytes = 512L << 20;
         /// <summary>Tests only: a smaller block limit than <see cref="BlockMaxBytes"/>.</summary>
         internal static long? BlockMaxBytesForTests;
         private static long BlockLimit => BlockMaxBytesForTests ?? BlockMaxBytes;
@@ -682,17 +682,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What payments paid the vault's own scripts, each worked out once: a payment stays the same one when its set is made anew.</summary>
         internal sealed class PaidToOwn
         {
-            private readonly HashSet<string> _scripts;
-            private readonly OwnKeys _keys;
+            private readonly Func<IEnumerable<string?>, HashSet<string>> _own;
+            private HashSet<string>? _scripts;
+            private OwnKeys? _keys;
             private readonly Dictionary<PackedPayment, long> _sats = new(ReferenceEqualityComparer.Instance);
 
-            public PaidToOwn(HashSet<string> ownScripts) => (_scripts, _keys) = (ownScripts, new OwnKeys(ownScripts));
+            public PaidToOwn(Func<IEnumerable<string?>, HashSet<string>> own) => _own = own;
+
+            // Only the winning payments need their change counted. Leave other payments packed.
+            private static IEnumerable<string?> Destinations(PackedOutputs packed)
+            {
+                for (var i = 0; i < packed.Sats.Length; i++)
+                {
+                    var from = i == 0 ? 0 : packed.Ends[i - 1];
+                    yield return packed.Odd != null && packed.Odd.TryGetValue(i, out var odd) ? odd
+                        : Hex(packed.Scripts.AsSpan(from, packed.Ends[i] - from));
+                }
+            }
 
             /// <summary>What left the vault with the payment: its coins less what it paid the vault back.</summary>
             public long LeftTheVault(KeptSet set, int at)
             {
                 var payment = set.Payments[at];
-                if (!_sats.TryGetValue(payment, out var own)) _sats[payment] = own = ToOwn(payment.Outputs, _scripts, _keys);
+                if (!_sats.TryGetValue(payment, out var own))
+                {
+                    var scripts = _own(Destinations(payment.Outputs));
+                    if (!ReferenceEquals(scripts, _scripts)) (_scripts, _keys) = (scripts, new OwnKeys(scripts));
+                    _sats[payment] = own = ToOwn(payment.Outputs, scripts, _keys!);
+                }
                 return Math.Max(0, payment.InputSats - own);
             }
         }
@@ -1106,7 +1123,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 inputs = new List<string>(packedInputs.Length / 36);
                 for (var i = 0; i < packedInputs.Length; i += 36)
-                    inputs.Add(Hex(packedInputs.AsSpan(i, 32)) + ":" + BitConverter.ToUInt32(packedInputs, i + 32).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    inputs.Add(OutpointOf(packedInputs.AsSpan(i, 36)));
             }
             else inputs = payment.OddInputs!.ToList();
             return new VaultPaymentRow
@@ -1119,7 +1136,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Lower-case hex of whole bytes (what a script is written as), which packs and comes back the same.</summary>
-        private static bool IsHex(string? text)
+        internal static bool IsHex(string? text)
         {
             if (text == null || text.Length % 2 != 0) return false;
             foreach (var c in text) if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f')) return false;
@@ -1128,7 +1145,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static int Nibble(char c) => c <= '9' ? c - '0' : c - 'a' + 10;
 
-        private static string Hex(ReadOnlySpan<byte> bytes)
+        internal static string Hex(ReadOnlySpan<byte> bytes)
         {
             const string digits = "0123456789abcdef";
             Span<char> chars = bytes.Length <= 256 ? stackalloc char[bytes.Length * 2] : new char[bytes.Length * 2];
@@ -1137,7 +1154,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A coin "txid:output" of 64 lower-case hex digits and an output number written plainly, packed in 36 bytes.</summary>
-        private static bool TryPackOutpoint(string outpoint, Span<byte> into)
+        internal static bool TryPackOutpoint(string outpoint, Span<byte> into)
         {
             if (outpoint.Length < 66 || outpoint[64] != ':' || !IsHex(outpoint[..64])) return false;
             var number = outpoint[65..];
@@ -1147,6 +1164,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BitConverter.TryWriteBytes(into[32..], vout);
             return true;
         }
+
+        /// <summary>What <see cref="TryPackOutpoint"/> packed.</summary>
+        internal static string OutpointOf(ReadOnlySpan<byte> packed) =>
+            Hex(packed[..32]) + ":" + BitConverter.ToUInt32(packed[32..]).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         /// <summary>
         /// What a packed payment takes besides its outputs, as the runtime holds it: the object and its strings, and its coins.

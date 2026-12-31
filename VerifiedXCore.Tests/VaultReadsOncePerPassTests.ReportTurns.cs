@@ -30,7 +30,11 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(vault.Script.ToHex(), Assert.Single(BtcAttestStore.SweepCoins(vault.Uid, current.ScriptHex, null)).ScriptHex);
                 using var counts = CountedAttestStore.Install();
                 var before = BtcAttestStore.ScriptRowOfCoinCallsForTests;
-                Assert.True(BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1) > 0);
+                var fee = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
+                Assert.True(fee > 0);
+                Assert.Equal(0, BtcAttestStore.ScriptRowOfCoinCallsForTests - before);
+                Assert.Equal(0, counts.Documents(BtcAttestStore.Coins));
+                Assert.Equal(fee, BtcWithdrawals.ReadSweepFeesAhead(vault.Uid, null, Tip + 1, useTotals: false));
                 Assert.Equal(1, BtcAttestStore.ScriptRowOfCoinCallsForTests - before);
                 Assert.Equal(1, counts.Documents(BtcAttestStore.Coins));
                 Assert.Equal(0, counts.OverlappingQueries);

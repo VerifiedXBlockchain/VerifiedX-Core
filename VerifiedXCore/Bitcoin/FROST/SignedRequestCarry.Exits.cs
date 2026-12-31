@@ -8,6 +8,7 @@ using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.FROST
@@ -18,7 +19,8 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// pay the burn twice. Every node therefore holds an exit a payment of which may be signed (<see cref="Carried.ExitParts"/>)
     /// until each of those payments is taken for it on this chain, or can pay it no more (<see cref="MayYetPay"/>). Until then it goes back as it
     /// was signed or is made again with what those payments may pay on the same vaults for the same amounts (<see cref="ExitPartsToKeep"/>), no node
-    /// takes one without it, or the cancellation of the exit, into its mempool or a block of its own, no caster agrees to a refund of the burn,
+    /// takes one without it, or the cancellation of the exit, into its mempool or a block of its own, a caster looks for another producer than one whose draft has
+    /// such a transaction (<see cref="DraftRefusal"/>), no caster agrees to a refund of the burn,
     /// no validator vouches on Base for giving back what such a payment may pay (<see cref="GiveBackRefusal"/>), and none signs for
     /// an exit that leaves it out (<see cref="PaidElsewhereRefusal"/>). These are
     /// this node's rules, not a block's: no block shows what was signed on a chain that was left.
@@ -268,17 +270,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// for the exit a rewind removed may still confirm, or has, the exit is not cancelled, which would have the burn given back on
         /// Base as well, and it is made again only with what that may pay (<see cref="ExitPartsToKeep"/>).
         /// </summary>
-        private static string? HeldExitRefusal(Transaction? tx)
+        private static string? HeldExitRefusal(Transaction? tx) => HeldExitRefusal(tx, ExitPartsToKeep);
+
+        private static string? HeldExitRefusal(Transaction? tx, Func<string?, Dictionary<string, long>?> partsToKeep)
         {
-            if (tx?.TransactionType is not (TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)) return null;
+            if (!MakesOrControlsAnExit(tx)) return null;
             try
             {
                 // Nothing held, as on nearly every node: its Data is not read.
                 if (!(Coll() ?? throw new System.IO.IOException("the vBTC store is not open")).Exists(DbQuery.GT(nameof(Carried.ExitBurn), ""))) return null;
                 if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
-                    return BtcWithdrawals.ParseExitControl(tx.Data, VBTCService.NextBlockHeight) is { Action: BtcWithdrawals.CancelAction } cancel && ExitPartsToKeep(cancel.BurnHash) != null
+                    return BtcWithdrawals.ParseExitControl(tx.Data, VBTCService.NextBlockHeight) is { Action: BtcWithdrawals.CancelAction } cancel && partsToKeep(cancel.BurnHash) != null
                         ? "Validators may have signed a Bitcoin payment of this exit before the chain was rewound, and it may still confirm or has, so this node does not take its cancellation." : null;
-                if (BtcWithdrawals.ExitBurnOf(tx) is not { Length: > 0 } burn || ExitPartsToKeep(burn) is not { } keep) return null;
+                if (BtcWithdrawals.ExitBurnOf(tx) is not { Length: > 0 } burn || partsToKeep(burn) is not { } keep) return null;
                 var asked = BtcWithdrawals.ExitPartsAsked(tx);
                 return asked != null && keep.All(p => asked.GetValueOrDefault(p.Key) == p.Value) ? null
                     : "Validators may have signed a Bitcoin payment of this burn's exit on other vaults, or for other amounts, before the chain was rewound, and it may still confirm or has, so this node takes the exit only with that part of it as it was.";
@@ -289,6 +293,34 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return "This node cannot read just now what it holds of this burn's exit over a rewind, so it does not take the transaction. Try again in a moment.";
             }
         }
+
+        /// <summary>
+        /// Why this caster looks for another producer first, or null: its draft makes or cancels an exit as this node takes it into no block of its own (<see cref="HeldExitRefusal"/>).
+        /// Asked only as it chooses whom to vote for. A block the casters agreed on is signed and taken whatever this says: they may hold different exits, and the chain goes on.
+        /// </summary>
+        internal static string? DraftRefusal(Block draft)
+        {
+            // What is held of a burn is read once a draft, however often it is named there: nothing but its size was checked of the draft yet.
+            var (looking, held) = (System.Diagnostics.Stopwatch.StartNew(), new Dictionary<string, Dictionary<string, long>?>(StringComparer.Ordinal));
+            Dictionary<string, long>? PartsToKeep(string? burnId)
+            {
+                var burn = VBTCBridgeBtcExitState.NormalizeBurn(burnId);
+                return held.TryGetValue(burn, out var parts) ? parts : held[burn] = ExitPartsToKeep(burn);
+            }
+            foreach (var tx in draft.Transactions ?? Enumerable.Empty<Transaction>())
+            {
+                if (!MakesOrControlsAnExit(tx)) continue;
+                if (tx.Data?.Length > LedgerIntegrityRules.DefaultMaxTxSizeBytes) continue;       // no block can carry it, and its many locks take long to read
+                if (HeldExitRefusal(tx, PartsToKeep) is { } why) return why;
+                if (looking.ElapsedMilliseconds > LongestLookAtADraftMs) return null;
+            }
+            return null;
+        }
+
+        /// <summary>How long a caster looks through one draft: the checks of a round share a window of seconds, and a producer may send thousands of such transactions.</summary>
+        internal const int LongestLookAtADraftMs = 1_000;
+
+        private static bool MakesOrControlsAnExit(Transaction? tx) => tx?.TransactionType is TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC;
 
         /// <summary>
         /// A held exit to Bitcoin: let go once none of the payments that may be signed for it may yet pay it (<see cref="MayYetPay"/>): what this chain

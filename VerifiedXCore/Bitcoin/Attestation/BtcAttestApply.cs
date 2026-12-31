@@ -47,7 +47,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
                 // And at RekeyDueTimeBackfillHeight itself, so a key already due has its time from that very block.
-                if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
+                // From KeyClassRecordedHeight a bounded part of the keys in each block of a count, the count begun in such a block.
+                if (vfxHeight >= Globals.KeyClassRecordedHeight)
+                    BtcVaultKeys.CountHealthSlice(vfxHeight, db, blockTimestamp);
+                else if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
                     BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it
@@ -202,6 +205,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // RequiredThreshold is written as 51 by every creation route whatever the ceremony used.)
                     MinSigners = FrostDkgAttestation.ParseProof(vault.Feature.DKGProof)?.Threshold is > 0 and var attested
                         ? attested : FrostDkgAttestation.ThresholdFor(holders.Count, vault.Feature.RequiredThreshold),
+                    // Its class, kept from the height for the keys' health count (it reads the vault for a row without it).
+                    S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? vault.Feature.IsS3C : null,
                 }, db);
             }
             catch (Exception ex)
@@ -299,7 +304,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                      .Where(c => !c.VaultMade && !c.IsCoinbase && c.ShallowBudget != true && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
                                      .OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
                         {
-                            var raised = Clone(earlier);
+                            var raised = earlier.Copy();
                             raised.RequiredDepthAtCredit = depth;
                             BtcAttestStore.SaveCoin(raised, earlier, db);
                         }
@@ -337,7 +342,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (effect.IsFreeze)
                 {
                     if (existing == null) continue; // a coin is created before anything can freeze it
-                    var frozen = Clone(existing);
+                    var frozen = existing.Copy();
                     frozen.Status = VaultCoinStatus.Frozen;
                     frozen.SpentByTxid = effect.Txid;
                     frozen.SpentInHeight = effect.BitcoinHeight;
@@ -349,7 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (effect.IsSpend)
                 {
                     if (existing == null) continue; // created and spent inside this report: written by the create below, then here
-                    var spent = Clone(existing);
+                    var spent = existing.Copy();
                     spent.Status = VaultCoinStatus.Spent;
                     spent.SpentByTxid = effect.Txid;
                     spent.SpentInHeight = effect.BitcoinHeight;
@@ -378,7 +383,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
                         && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(effect), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
-                    BtcAttestStore.SaveCoin(created, existing, db, newHeights);
+                    BtcAttestStore.SaveCoin(created, existing, db, newHeights, effect.DepositKey);
                 }
             }
             together.Done();
@@ -497,14 +502,5 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests compare the saved answer with an independent read for every output.</summary>
         internal static Action<bool, bool>? CheckBackingForTests;
-
-        private static VaultCoinRow Clone(VaultCoinRow c) => new()
-        {
-            Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
-            IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
-            AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
-        };
     }
 }

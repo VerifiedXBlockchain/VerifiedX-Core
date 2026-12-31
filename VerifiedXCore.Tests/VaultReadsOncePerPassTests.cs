@@ -347,7 +347,7 @@ namespace VerifiedXCore.Tests
             await ValidThenApply(Tip + 1, stopped);
             Assert.All(stopped, r => Assert.Equal(coinsEach, Row(r, vault.Uid).Pins.Single().Inputs.Count));
             await AdvanceTo(Tip + BtcAttestRules.StuckPinBlocks + 1);
-            // A coin too small to move on each replaced key: every plan looks at every one of them.
+            // A coin too small to move on each replaced key leaves the same plan as an empty key.
             var replaced = BtcAttestStore.ScriptRowsForVault(vault.Uid).Take(keys - 1).Select(k => Script.FromHex(k.ScriptHex)).ToArray();
             await MineAndReport(Pay(null, replaced.Select(s => (s, 330L)).ToArray()));
             var sweepsBefore = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned).Count(w => w.IsSweep);

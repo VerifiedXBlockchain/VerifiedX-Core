@@ -29,6 +29,11 @@ namespace VerifiedXCore.Services
             if (competingBlocks == null || competingBlocks.Count == 0)
                 return null;
             
+            if (GenesisRules.Selected && competingBlocks.Any(b => b.block?.Height == 0))
+            {
+                competingBlocks = competingBlocks.Where(b => b.block != null && GenesisRules.Refusal(b.block) == null).ToList();
+                if (competingBlocks.Count == 0) return null;
+            }
             if (competingBlocks.Count == 1)
                 return competingBlocks[0].block;
 

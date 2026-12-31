@@ -18,43 +18,32 @@ namespace VerifiedXCore.Data
 {
     internal class TransactionData
     {
-        public static bool GenesisTransactionsCreated = false;
-        public static async Task CreateGenesisTransction()
+        internal static IEnumerable<Transaction> GenesisPayments(IReadOnlyDictionary<string, decimal> balanceSheet)
         {
-            if (GenesisTransactionsCreated != true)
+            var timeStamp = TimeUtil.GetTime();
+            foreach (var item in balanceSheet)
             {
-                var trxPool = TransactionData.GetPool();
-                await trxPool.DeleteAllSafeAsync();
-                var timeStamp = TimeUtil.GetTime();
-
-                var balanceSheet = GenesisBalanceUtility.GenesisBalances();
-                foreach(var item in balanceSheet)
+                var addr = item.Key;
+                var balance = item.Value;
+                var gTrx = new Transaction
                 {
-                    var addr = item.Key;
-                    var balance = item.Value;
-                    var gTrx = new Transaction
-                    {
-                        Amount = balance,
-                        Height = 0,
-                        FromAddress = "rbx_genesis_transaction",
-                        ToAddress = addr,
-                        Fee = 0,
-                        Hash = "", //this will be built down below. showing just to make this clear.
-                        Timestamp = timeStamp,
-                        Signature = "COINBASE_TX",
-                        TransactionType = TransactionType.TX,
-                        Nonce = 0
-                    };
+                    Amount = balance,
+                    Height = 0,
+                    FromAddress = "rbx_genesis_transaction",
+                    ToAddress = addr,
+                    Fee = 0,
+                    Hash = "", //this will be built down below. showing just to make this clear.
+                    Timestamp = timeStamp,
+                    Signature = "COINBASE_TX",
+                    TransactionType = TransactionType.TX,
+                    Nonce = 0
+                };
 
-                    gTrx.Build();
-
-                    AddToPool(gTrx);
-
-                }
-
+                gTrx.Build();
+                yield return gTrx;
             }
-
         }
+
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
@@ -2611,7 +2600,7 @@ namespace VerifiedXCore.Data
                 {
                     // A holder set that cannot be read leaves the request out of this block; it must not cost the block.
                     bool holder;
-                    try { holder = LedgerIntegrityRules.WithdrawalKeyHolders(tx).Contains(self); }
+                    try { holder = LedgerIntegrityRules.HoldsWithdrawalKey(tx, self); }
                     catch (Exception ex) { holder = false; ErrorLogUtility.LogError($"Key holders of aged withdrawal request {tx.Hash} could not be read: {ex.Message}", "TransactionData.ProcessTxPool()"); }
                     if (!holder)
                     {

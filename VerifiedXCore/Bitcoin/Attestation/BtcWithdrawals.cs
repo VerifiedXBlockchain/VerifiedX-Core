@@ -386,6 +386,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             using var applying = new ApplyingPins(vfxHeight, db);
             if (effects == null || effects.Count == 0) return;
+            using var keyCheck = VaultKeyCheckReads.Open();
             try
             {
                 using var rowReads = RowReadsOnce(db); // a row once until it is saved, not again for each of its coins
@@ -481,7 +482,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                 // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
                                 ChargeReport(vfxHeight, db, PinMatchCharge);
                                 bool? inPlaceOfAnother = null;
-                                var ownScripts = ReportOwnScripts(coin.SmartContractUID, db);
+                                var ownScripts = ReportOwnScripts(coin.SmartContractUID, db, spend.Outputs);
                                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts)
                                     ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ownScripts, ref inPlaceOfAnother);
                                 if (paid != null)
@@ -498,7 +499,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             IReadOnlyCollection<string> spent = closes != null ? closes.Spends(coin.SmartContractUID, spend.Txid, effects) : ReportSpendsOf(spend.Txid, row.SmartContractUID, effects).Inputs;
                             // The payment may be its own, at a fee the chain knows of no raise for.
                             bool PaysIt() => !answered && !paidBefore && spend.Outputs != null && !closes!.IsOfSeveralVaults(spend.Txid, effects)
-                                && PaidOutput(row, spend.Outputs, ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects).Sats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db), atLeastItsOwn: false) != null;
+                                && PaidOutput(row, spend.Outputs, ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects).Sats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db, spend.Outputs), atLeastItsOwn: false) != null;
                             var held = TakenByAPaymentNeverFixed(row, live, spent, spend.Txid, vfxHeight, db) && (closes == null || closes.HoldsAtOnce(coin.SmartContractUID, spend.Txid, PaysIt));
                             if (held)
                             {
@@ -873,7 +874,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // so that it can take that one's coins without having to be requested again.
                         if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))
                             waitedForByVault[row.SmartContractUID] = waitedFor =
-                                LowestRateWaitedFor(row.SmartContractUID, FixedWithdrawal.OfVault(row.SmartContractUID, db), vfxHeight);
+                                LowestRateWaitedFor(row.SmartContractUID, KeptFixedRows.Of(row.SmartContractUID, db), vfxHeight);
                         if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight)) continue;
                         if (CheckPaymentBeforeRefund(row, vfxHeight, db)) { closed++; continue; }
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
@@ -1171,7 +1172,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Leave an expired held request to close without fixing new coins. The periodic
             // retry still gives every waiting row its last try, even if resumed in a later block.
             if (!periodicRetry && vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0
-                && PastItsWindow(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
+                && ClosesUntried(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
                 return false;
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
@@ -1194,6 +1195,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             ChargePinWork(vfxHeight, PinTryCharge);
+            if (WaitsForCoinReads(row.SmartContractUID, vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
             ChargeVaultRead(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
@@ -1237,13 +1243,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
         internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
 
-        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db)
+        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db, bool forCoinReads = false)
         {
-            if (row.WaitingReason == reason) return;
+            if (row.WaitingReason == reason)
+            {
+                if (!forCoinReads || row.WaitsForCoinReads != null) return;
+                row.WaitsForCoinReads = true; // held already, for something else: it keeps its place
+                if (!KeepNote(row, vfxHeight, db)) BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
+                return;
+            }
+            row.WaitsForCoinReads = forCoinReads ? true : null;
             // From Globals.WithdrawalMatchBudgetHeight, when it was first held back by the budget (HeldInTurn); none once it waits for anything else.
             if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight)
-                // A row waiting again for its large vault's turn keeps the place its mark held.
-                row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null : row.MatchMark is { } mark && mark.Since < vfxHeight ? mark.Since : vfxHeight;
+                // A row waiting again for its large vault's turn keeps the place its mark held; not one held past its window, which its turn still tries (ClosesUntried).
+                row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null
+                    : row.MatchMark is { } mark && mark.Since < vfxHeight && !(vfxHeight >= Globals.CoinWaitsCountedHeight && PastItsWindow(row, vfxHeight)) ? mark.Since : vfxHeight;
             else if (row.HeldSinceVfxHeight != null && reason != PinBudgetWaitingReason) row.HeldSinceVfxHeight = null;
             row.WaitingReason = reason;
             if (reason == PinBudgetWaitingReason) EnterIfUnmarked(row, vfxHeight, db, save: false); // a large vault's: into the turns, saved below
@@ -1494,13 +1508,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SaveCoinHolders(freed, db);
         }
 
-        private static VaultCoinRow Copy(VaultCoinRow c) => new()
-        {
-            Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
-            IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
-            AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
-        };
+        private static VaultCoinRow Copy(VaultCoinRow c) => c.Copy();
     }
 }

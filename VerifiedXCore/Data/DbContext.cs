@@ -273,16 +273,39 @@ namespace VerifiedXCore.Data
 
         /// <summary>One of this node's stores, opened with the room in it shared out between requests and blocks (<see cref="StoreRoom"/>).</summary>
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
-            new(new StoreRoom(OpenEngine(file)), mapper);
+            Named(new(new StoreRoom(OpenEngine(file)), mapper), file);
+
+        internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, StoreRoom.CollectionRevision> ReserveWrites = new();
+        private static LiteDatabase OpenReserve(string file)
+        {
+            var writes = new StoreRoom.CollectionRevision(RSRV_RESERVE_TRANSACTIONS);
+            var db = new LiteDatabase(new StoreRoom(OpenEngine(file), writes));
+            ReserveWrites.Add(db, writes);
+            return db;
+        }
 
         private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
-            OpenAttestation(OpenEngine(file), mapper);
+            Named(OpenAttestation(OpenEngine(file), mapper), file);
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, string> FileNames = new();
+
+        private static LiteDatabase Named(LiteDatabase db, string file)
+        {
+            FileNames.AddOrUpdate(db, Path.GetFileName(file));
+            return db;
+        }
+
+        /// <summary>The name of the file a store was opened from, for a message that tells an operator which file to remove; else its name here.</summary>
+        internal static string FileNameOf(LiteDatabase db) =>
+            FileNames.TryGetValue(db, out var file) ? file : Stores().FirstOrDefault(s => ReferenceEquals(s.Db, db)).Name ?? "its store";
 
         internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
         {
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
-            var db = new LiteDatabase(new StoreRoom(engine, writes), mapper);
+            var headers = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers, byId: true);
+            var db = new LiteDatabase(new StoreRoom(engine, writes, headers), mapper);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+            VerifiedXCore.Bitcoin.Attestation.AttestedHeaderTimes.Watch(db, headers);
             return db;
         }
 
@@ -297,6 +320,11 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             DB = Open(path + RSRV_DB_NAME, mapper);
+            if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
+            {
+                DB.Dispose();
+                throw new Services.GenesisRules.WrongChainException(why);
+            }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);
@@ -317,7 +345,7 @@ namespace VerifiedXCore.Data
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
-            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
             DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
             DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);
@@ -354,6 +382,10 @@ namespace VerifiedXCore.Data
                 rsrvTransactions.EnsureIndex(ReserveTransactions.HandoverIndexName, ReserveTransactions.HandoverIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
+            try { rsrvTransactions.EnsureIndex(ReserveTransactions.PendingTransferIndexName, ReserveTransactions.PendingTransferIndexExpression); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Pending vault transfer index: {ex.Message}", "DbContext.Initialize()"); }
+            try { Services.ReserveSettlement.EnsureIndexes(rsrvTransactions); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reserve settlement indexes: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every
             // request row ever stored, on every node, and the table only grows (fifth review, round 33). Readers keep the
             // order they read rows in before (by Id) wherever more than one can match.
@@ -551,6 +583,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
+            VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Committed(); // and what admissions kept of a vault's figures (genesis and the start; an ordinary block does not commit here)
         }
 
         public static void Rollback(string location = "", string message = "")
@@ -596,7 +629,7 @@ namespace VerifiedXCore.Data
             //DB_Settings.Rollback();
             DB_Reserve.Rollback();
             DB_Privacy.Rollback();
-            DB_BtcAttest.Rollback();
+            if (DB_BtcAttest.Rollback()) VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.RolledBack();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
             VerifiedXCore.Bitcoin.Attestation.GiveBackLocks.Forget(); // and locks, exits and their parts
             VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
@@ -648,6 +681,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
+            VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Committed(); // and what admissions kept of a vault's figures (genesis and the start; an ordinary block does not commit here)
 
             //dispose connection to DB
             CloseDB();
@@ -735,7 +769,7 @@ namespace VerifiedXCore.Data
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
-            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
             DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
             DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);

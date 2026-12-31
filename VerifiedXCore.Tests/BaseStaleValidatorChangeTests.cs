@@ -80,6 +80,8 @@ namespace VerifiedXCore.Tests
             BaseBridgeService.ReadSignerViewForTests = null;
             BaseBridgeService.ReadPendingRemovalForTests = null;
             BaseValidatorSyncService.SubmitForTests = null;
+            BaseRemovalProposal.AttemptForTests = null;
+            BaseRemovalProposal.ForgetForTests();
             BaseValidatorSyncService.PendingChangeEtaForTests = null;
             BaseValidatorSyncService.PendingChangeForTests = null;
             ForgetReads();
@@ -120,6 +122,7 @@ namespace VerifiedXCore.Tests
             public long Eta;
             public (List<string> Validators, long Eta)? Removal;
             public long RemovalHeight = 1;
+            public BigInteger? RemovalNonce;                                          // RemovalProposed's; null for one a test puts there itself
             public readonly List<string> Calls = new();
 
             public static int Need(int n) => Math.Max(2, (n * 2 + 2) / 3);           // _recalculateThresholds
@@ -129,7 +132,14 @@ namespace VerifiedXCore.Tests
             public void Pass(TimeSpan time)
             {
                 if (Eta != 0) Eta -= (long)time.TotalSeconds;
-                if (Removal is { } r) Removal = (r.Validators, r.Eta - (long)time.TotalSeconds);
+                if (Removal is { } r)
+                {
+                    Removal = (r.Validators, r.Eta - (long)time.TotalSeconds);
+                    // Time goes by here in that the eta comes closer. A removal's own never changes, and what the nodes keep of one goes by it: it is the same one still.
+                    var kept = DbContext.DB_vBTC.GetCollection<VerifiedXCore.Bitcoin.Models.BaseRemovalOverride>("rsrv_base_removal_override");
+                    foreach (var row in kept.FindAll().Where(row => row.BoundTo != null).ToList()) { row.BoundTo = null; kept.Update(row); }
+                    BaseRemovalProposal.ForgetForTests();
+                }
                 ForgetReads();
             }
 
@@ -168,7 +178,7 @@ namespace VerifiedXCore.Tests
                         var (names, height) = ((List<string>)args[0], (long)(BigInteger)args[1]);
                         if (Removal != null) return Reverts("RemovalAlreadyPending");
                         if (Signed(VbtcbTypedData.ProposeRemovalDigestV6(names.ToArray(), height, Nonce, BaseBridgeService.BaseChainId, Address), (List<byte[]>)args[2]) < Math.Max(2, Validators.Count / 2 + 1)) return Reverts("NotEnoughSignatures");
-                        (Removal, RemovalHeight) = ((names, TimeUtil.GetTime() + Delay), height);
+                        (Removal, RemovalHeight, RemovalNonce) = ((names, TimeUtil.GetTime() + Delay), height, Nonce);
                         break;
                     }
                     case "executeRemoval":
@@ -282,6 +292,7 @@ namespace VerifiedXCore.Tests
             BaseValidatorSyncService.PendingChangeForTests = () => Task.FromResult<BaseValidatorSyncService.PendingChangeV6?>(new BaseValidatorSyncService.PendingChangeV6(_contract.Add, _contract.Remove, _contract.Eta));
             BaseValidatorSyncService.PendingChangeEtaForTests = () => Task.FromResult<BigInteger?>(_contract.Eta);
             BaseValidatorSyncService.SubmitForTests = (f, a) => _contract.Send(f, a);
+            BaseRemovalProposal.AttemptForTests = _ => Task.FromResult(_contract.RemovalNonce);
             _network = new BaseSignerSetTests.ValidatorNetwork(_at);
             Globals.HttpClientFactory = _network;
         }
@@ -2847,6 +2858,221 @@ namespace VerifiedXCore.Tests
             await _contract.Send("executeRemoval", Array.Empty<object>());
             Assert.Equal(20, _contract.Validators.Count);
             Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// The same with nobody acting by hand. So many are gone for good that those left, or those left without a few that refuse
+        /// everything, are fewer than two thirds of the list. While the silent seats count nothing of the list changes. Once they do not, a majority
+        /// takes them off by itself, no node vetoes that, and the list does what needs two thirds again: the seats that came meanwhile go on.
+        /// </summary>
+        [Theory]
+        [InlineData(30, 10, 2, 0)]
+        [InlineData(12, 5, 0, 0)]
+        [InlineData(12, 5, 0, 5)]
+        [InlineData(20, 9, 0, 0)]
+        public async Task ManySeatsGoneForGood_AreTakenOffByAMajority_WithNobodyActingByHand(int listed, int gone, int refusing, int come)
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var (seats, late) = (New(listed), New(come));
+            await Start(seats, late);
+            var (dark, group) = (seats.Take(gone).ToList(), seats.TakeLast(refusing).ToList());
+            var live = _all.Except(dark).ToList();
+            await SilentFrom(dark, live);
+            var there = live.Except(group).Except(late).ToList();
+            Assert.InRange(there.Count, listed / 2 + 1, V6Contract.Need(listed) - 1);
+            Down(dark.Concat(group));
+            Assert.All(dark, v => Assert.Equal(SeatState.Suspended, Row(v).State));
+            await Loops(there, hours: 0.8);
+            Assert.Empty(_contract.Calls);
+
+            while (Row(dark[0]).State != SeatState.Out) await NextChangePoint(live);
+            Assert.All(dark, v => Assert.Equal(SeatState.Out, Row(v).State));
+            Assert.All(late, v => Assert.Equal(SeatState.Seat, Row(v).State));
+            var wanted = Bases(live).ToHashSet();
+            var answered = new List<(string By, string Ip)>();
+            _network.Answered = (by, ip, body) => { if (_contract.Calls.Count == 0 && body.Contains($"\"{BaseValidatorSyncService.Gone}\"")) lock (answered) answered.Add((by, ip)); };
+            for (var day = 0; day < 14 && !wanted.SetEquals(_contract.Validators); day++)
+            {
+                for (var calls = -1; calls != _contract.Calls.Count;) { calls = _contract.Calls.Count; await Loops(live.Except(group).Where(v => _contract.Validators.Contains(v.Base)).ToList(), hours: 1.5); }
+                Assert.Empty(_contract.Validators.Concat(_contract.Add).Except(wanted).Except(Bases(dark)));
+                _contract.Pass(TimeSpan.FromHours(21));
+                await NextChangePoint(live);
+            }
+            Assert.True(wanted.SetEquals(_contract.Validators), $"the list is {_contract.Validators.Count}, not the {wanted.Count}: {string.Join(", ", _contract.Calls)}");
+            Assert.Equal(new[] { "proposeRemoval", "executeRemoval" }, _contract.Calls.Take(2));
+            // Its sender had an answer from every other validator that runs, not only from a majority: who signed it does not veto it.
+            Assert.Equal(there.Count - 1, answered.Where(a => a.By == answered[^1].By).Select(a => a.Ip).Distinct().Count());
+            Assert.DoesNotContain(_contract.Calls, c => c.StartsWith("cancelled"));
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// Two of twelve validators are gone for good, and a group of three fell silent with them. Then one of the group comes back in each contract's delay,
+        /// by turns, and signs nothing on Base. The removal that names it is carried out all the same: every validator that runs signed it, so nobody cancels
+        /// it. The one that came back is a new seat, and goes on the list again as one when it signs.
+        /// </summary>
+        [Fact]
+        public async Task SeatsThatComeBackByTurns_KeepNobodyOnTheList_WhoIsGoneForGood()
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var seats = New(12);
+            await Start(seats);
+            var (dark, group, honest) = (seats.Take(2).ToList(), seats.Skip(2).Take(3).ToList(), seats.Skip(5).ToList());
+            var silent = dark.Concat(group).ToList();
+            await SilentFrom(silent, honest);
+            Down(silent);
+            while (silent.Any(v => Row(v).State != SeatState.Out)) await NextChangePoint(honest);
+            var (back, proposals) = (new List<V>(), 0);
+            for (var day = 0; day < 6 || day < 14 && _contract.Eta != 0; day++)
+            {
+                for (var calls = -1; calls != _contract.Calls.Count;) { calls = _contract.Calls.Count; await Loops(honest, hours: 0.9); }
+                _contract.Pass(TimeSpan.FromHours(22));
+                var proposed = _contract.Calls.Count(c => c == "proposeRemoval");
+                if (day < 5 && proposed > proposals) back.AddRange(group.Where(v => _contract.Removal?.Validators.Contains(v.Base) == true && Row(v).State == SeatState.Out).Take(1));
+                proposals = proposed;
+                await NextChangePoint(honest.Concat(back));
+                Assert.All(back, v => Assert.Equal(SeatState.Seat, Row(v).State));
+                if (day == 5) Down(silent.Except(back));                                               // until then it runs on VFX and signs nothing on Base
+            }
+            Assert.DoesNotContain(_contract.Calls, c => c.StartsWith("cancelled") || c.StartsWith("reverted"));
+            Assert.True(Independent(silent), string.Join(", ", _contract.Calls));
+            Assert.NotEmpty(back);
+            Assert.True(Bases(honest.Concat(back)).ToHashSet().SetEquals(_contract.Validators), $"{_contract.Validators.Count}: {string.Join(", ", _contract.Calls)}");
+        }
+
+        /// <summary>
+        /// Four of thirteen refuse everything, and two of the others lost their seat. Both are back before the removal the other seven proposed is carried
+        /// out: the list has nine again that sign, as many as it needs. Without the two the four could refuse to put them on it again, so the seven
+        /// veto what they signed, and the changes that two thirds sign keep the list whole.
+        /// </summary>
+        [Fact]
+        public async Task ARemovalWhoseValidatorsAreBack_IsVetoed_WhereAGroupCouldKeepThemOff()
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var seats = New(13);
+            await Start(seats);
+            var (dark, group) = (seats.Take(2).ToList(), seats.TakeLast(4).ToList());
+            var (live, honest) = (seats.Skip(2).ToList(), seats.Skip(2).SkipLast(4).ToList());
+            await SilentFrom(dark, live);
+            Down(dark.Concat(group));
+            while (dark.Any(v => Row(v).State != SeatState.Out)) await NextChangePoint(live);
+            await Loops(honest, hours: 0.9);
+            Assert.Equal(new[] { "proposeRemoval" }, _contract.Calls);
+            Assert.Equal(Bases(dark), _contract.Removal!.Value.Validators);
+            Down(group);
+            for (var day = 0; day < 6 || day < 12 && _contract.Eta != 0; day++)
+            {
+                _contract.Pass(TimeSpan.FromHours(21));
+                await NextChangePoint(seats);
+                for (var calls = -1; calls != _contract.Calls.Count;) { calls = _contract.Calls.Count; await Loops(honest.Concat(dark), hours: 0.9); }
+            }
+            Assert.Contains("cancelled 4", _contract.Calls);
+            Assert.DoesNotContain("executeRemoval", _contract.Calls);
+            Assert.True(Bases(seats).ToHashSet().SetEquals(_contract.Validators), $"{_contract.Validators.Count}: {string.Join(", ", _contract.Calls)}");
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
+        /// The signatures for that removal stay good while the contract's admin nonce stands. Held back until one it names is there again, it is
+        /// vetoed as any removal of a validator that counts; proposed right away, it is not.
+        /// </summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(3, true)]
+        public async Task TheAgreementToARemoval_IsNotForOneProposedLater(int hoursLater, bool vetoed)
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var seats = New(12);
+            await Start(seats);
+            var (dark, live) = (seats.Take(5).ToList(), seats.Skip(5).ToList());
+            await SilentFrom(dark, live);
+            while (Row(dark[0]).State != SeatState.Out) await NextChangePoint(live);
+            Down(dark);
+            for (var calls = _contract.Calls.Count; _contract.Calls.Count == calls;) await Loops(live, hours: 0.9);
+            Assert.Equal(new[] { "proposeRemoval" }, _contract.Calls);
+            var (named, eta) = _contract.Removal!.Value;
+            Assert.Subset(Bases(dark).ToHashSet(), named.ToHashSet());
+            _contract.Removal = (named, eta + hoursLater * 3600);
+            var back = dark.First(v => named.Contains(v.Base));
+            await NextChangePoint(live.Append(back));
+            Assert.Equal(SeatState.Seat, Row(back).State);
+            await Loops(live, hours: hoursLater + 2);
+            Assert.Equal(vetoed ? 1 : 0, _contract.Calls.Count(c => c.StartsWith("cancelled")));
+            Assert.Equal(!vetoed, _contract.Removal?.Validators.Contains(back.Base) == true);     // the next one is proposed without it
+        }
+
+        /// <summary>The last heartbeat of <paramref name="dark"/>, signed with their keys as on the chain, and then days without them until they are suspended.</summary>
+        private async Task SilentFrom(List<V> dark, List<V> live)
+        {
+            await Apply(Tip + 5, Life(dark).Zip(dark, (tx, v) => { tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, v.Key, v.Pub); return tx; }).ToList());
+            for (var day = 0; day < 6 && Row(dark[0]).State == SeatState.Seat; day++) await NextChangePoint(live);
+        }
+
+        /// <summary>
+        /// A node signs that removal as it sees it itself and in no other form: for a validator on the list, all of them and nobody else, once the
+        /// change had its time, and while nothing stands on the contract.
+        /// </summary>
+        [Fact]
+        public async Task TheRemovalOfThoseGoneForGood_IsSignedOnlyAsTheNodeWouldProposeIt()
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var (seats, outsider) = (New(12), NewV());
+            await Start(seats);
+            var (dark, live) = (seats.Take(5).ToList(), seats.Skip(5).ToList());
+            var names = Bases(dark).ToArray();
+            await SilentFrom(dark, live);
+            async Task Later() { while (Tip < ValidatorSeats.ChangePointAtOrBelow(Tip) + Day / 3) await Apply(Tip + 50); }
+            async Task<string> Asked(V by, string[] of, Action<BaseValidatorSyncService.ValidatorUpdateSignRequest>? with = null)
+            {
+                Globals.ValidatorAddress = by.Vfx;
+                var request = BaseValidatorSyncService.SignedRequest(BaseValidatorSyncService.Gone, of, null, ValidatorSeats.ChangePointAtOrBelow(Tip), _contract.Nonce.ToString());
+                with?.Invoke(request);
+                Globals.ValidatorAddress = live[0].Vfx;
+                ForgetReads();
+                var (signature, reason) = await BaseValidatorSyncService.SignValidatorUpdateAsync(request);
+                if (signature == null) return reason;
+                Assert.Equal(live[0].Base, ValidatorEthKeyService.RecoverSigner(VbtcbTypedData.ProposeRemovalDigestV6(of, request.VfxBlockHeight, _contract.Nonce, BaseBridgeService.BaseChainId, Address),
+                    signature, personalMessage: false)?.ToLowerInvariant());
+                return "signed";
+            }
+            await Later();
+            Assert.Equal(BaseValidatorSyncService.NotThisRemovalReason, await Asked(live[1], names));             // suspended: they count still
+
+            while (Row(dark[0]).State != SeatState.Out) await NextChangePoint(live);
+            Assert.Equal(BaseValidatorSyncService.NotThisRemovalReason, await Asked(live[1], names));             // the change goes first
+            await Later();
+            var due = Due().Remove.ToArray();
+            Assert.True(due.Length is > 0 && due.Length <= 5 && !due.Except(names).Any());
+            Assert.Equal("signed", await Asked(live[1], due));
+            Assert.Equal(BaseValidatorSyncService.NotThisRemovalReason, await Asked(live[1], due.Skip(1).ToArray()));
+            Assert.Equal(BaseValidatorSyncService.NotThisRemovalReason, await Asked(live[1], due.Skip(1).Append(live[2].Base).OrderBy(a => a, StringComparer.Ordinal).ToArray()));
+            Assert.Equal(BaseValidatorSyncService.NotThisRemovalReason, await Asked(live[1], Array.Empty<string>()));
+            Assert.Contains("at the request of a validator", await Asked(outsider, due));
+            Assert.Contains("at the request of a validator", await Asked(live[1], due, r => r.RequesterSignature = ""));
+            Assert.Contains("change point", await Asked(live[1], due, r => r.VfxBlockHeight -= Day));
+            (_contract.Remove, _contract.Eta) = (due.Take(1).ToList(), TimeUtil.GetTime() + 60);
+            Assert.Contains("change is pending", await Asked(live[1], due));
+            (_contract.Remove, _contract.Eta, _contract.Removal) = (new(), 0, (due.Take(1).ToList(), TimeUtil.GetTime() + 60));
+            Assert.Contains("already pending", await Asked(live[1], due));
+            _contract.Removal = null;
+            Assert.Equal("signed", await Asked(live[1], due));
+        }
+
+        /// <summary>
+        /// Validators that left by request may still sign, and their place is another's: with new seats missing from the list, a list without them is easier
+        /// to block. So where the change does not go because those new seats and some validators do not answer, no majority takes them off either.
+        /// </summary>
+        [Fact]
+        public async Task ThoseThatLeftByRequest_AreNotTakenOffByAMajority_WhereThatMakesTheListEasierToBlock()
+        {
+            var (there, late) = await ManyLeave(4);
+            Down(late.Concat(there.Take(2)).Concat(_all.Except(late).Except(there)));
+            await NextChangePoint(there.Concat(late));
+            var running = there.Skip(2).ToList();
+            Assert.InRange(running.Count, _contract.Validators.Count / 2 + 1, V6Contract.Need(_contract.Validators.Count) - 1);
+            Assert.NotEmpty(RuleNow().Goes(Array.Empty<string>()).Remove);
+            await Loops(running, hours: 2);
+            Assert.Empty(_contract.Calls);
         }
 
         /// <summary>

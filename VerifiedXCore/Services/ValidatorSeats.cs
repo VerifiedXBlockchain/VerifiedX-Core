@@ -122,7 +122,8 @@ namespace VerifiedXCore.Services
 
     /// <summary>
     /// The seats (trust model of 3 December 2026, section 4.1). A seat is an address whose validator bond has been funded
-    /// for <see cref="Globals.SeatAgeBlocks"/>, that is public (not S3C), and that has not left. P is the set of seats.
+    /// for <see cref="Globals.SeatAgeBlocks"/>, that is public (not S3C), and that has not left. P is the set of seats. From
+    /// <see cref="Globals.SeatAnchorAgeHeight"/> a bond funded by the anchor, a block before the first seats, is aged at once.
     ///
     /// <list type="bullet">
     /// <item><b>Change points.</b> P changes only at fixed blocks: <see cref="Globals.SeatPopulationHeight"/> and every
@@ -130,7 +131,7 @@ namespace VerifiedXCore.Services
     /// for the blocks after it up to the next (<see cref="SetInForceAt"/>).</item>
     /// <item><b>The first P</b> is the bonds funded since <see cref="Globals.SeatAnchorHeight"/> or earlier, unexited, aged at
     /// the start, public, with a registration or heartbeat in the <see cref="Globals.SeatSignOfLifeBlocks"/> blocks before
-    /// it. The anchor is a block already mined when the rule was published, so nobody can bond for it once it is known.</item>
+    /// it.</item>
     /// <item><b>Every later seat enters through the join queue,</b> in the order its stake became aged, then by address (from
     /// <see cref="Globals.SeatReturnsUnpacedHeight"/> in the order they queued, <see cref="InQueueOrder"/>). At
     /// most <see cref="JoinsAt"/> enter at one change point: about 10% of N in <see cref="Globals.SeatJoinWindowBlocks"/>
@@ -435,13 +436,13 @@ namespace VerifiedXCore.Services
                 else Save(row, db);
             }
             // At most MaxSeats, the longest aged first (then by address); the rest queue at the next change point.
-            foreach (var (row, bond) in qualified.OrderBy(q => AgedAt(q.Bond)).ThenBy(q => q.Row.Address, StringComparer.Ordinal))
+            foreach (var (row, bond) in qualified.OrderBy(q => AgedAt(q.Bond, height)).ThenBy(q => q.Row.Address, StringComparer.Ordinal))
             {
                 if (seated < MaxSeats)
                 {
                     row.State = SeatState.Seat;
                     row.EnteredAtHeight = height;
-                    row.AgedAtHeight = AgedAt(bond);
+                    row.AgedAtHeight = AgedAt(bond, height);
                     row.BondFundedSinceHeight = bond.FundedSinceHeight;
                     seated++;
                 }
@@ -569,7 +570,7 @@ namespace VerifiedXCore.Services
                         {
                             row.State = SeatState.Queued;
                             row.QueuedAtHeight = height;
-                            row.AgedAtHeight = AgedAt(bond!, row);
+                            row.AgedAtHeight = AgedAt(bond!, height, row);
                             row.BondFundedSinceHeight = bond!.FundedSinceHeight;
                             // Its clock from an earlier stint is kept: only a whole exit time served as a seat clears it. Cleared
                             // here, a seat could go out, queue again and go quiet once more on a fresh clock, and a few seats
@@ -591,7 +592,7 @@ namespace VerifiedXCore.Services
             foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).ToList())
                 Leave(row, height, db);
             var asking = rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat).ToList();
-            var unswept = MigratesFirst(height) && asking.Count > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HoldersOfUnswept(db) : null;
+            var unswept = MigratesFirst(height) && asking.Count > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HoldersOfUnswept(asking.Select(r => r.Address).ToList(), db) : null;
             foreach (var row in asking
                          .Where(r => unswept == null || !unswept.Contains(r.Address) || height - r.LeaveRequestedAtHeight >= MigrateFirstMaxBlocks)
                          .OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)
@@ -951,9 +952,6 @@ namespace VerifiedXCore.Services
             seats.Count(r => HasSignOfLife(r.LastSignOfLifeHeight, height, VBTCValidatorRegistry.SCAN_WINDOW)
                 && set.Members.BinarySearch(r.Address, StringComparer.Ordinal) >= 0) * 2 <= set.Reference;
 
-        /// <summary>The block from which a bond's stake is aged for a seat.</summary>
-        private static long AgedAt(ValidatorBondRow bond) => bond.FundedSinceHeight + Globals.SeatAgeBlocks;
-
         /// <summary>
         /// A bond that still holds a seat or a place in the queue at the change point <paramref name="height"/>: funded,
         /// unexited, public, and (from Globals.SlashBurnHeight) not slashed by a block below it.
@@ -978,6 +976,10 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static bool InReference(ValidatorSeatRow row) =>
             row.State == SeatState.Seat || row.State == SeatState.Suspended || (row.State == SeatState.Queued && row.Returning);
+
+        /// <summary>Whether an address lost its seat while it was suspended, not at its own request, and has shown no life since the suspension.</summary>
+        internal static bool LostBySilence(ValidatorSeatRow row) =>
+            row.State == SeatState.Out && row.SuspendedAtHeight > row.ExitPointHeight && row.LastSignOfLifeHeight < row.SuspendedAtHeight;
 
         /// <summary>
         /// Whether a row, as the change point <paramref name="height"/> leaves it, is in the count the ceremony stop compares P with
@@ -1010,15 +1012,25 @@ namespace VerifiedXCore.Services
 
         /// <summary>A bond that may take a seat at <paramref name="height"/>: as <see cref="Holds"/>, and aged.</summary>
         private static bool Qualifies(ValidatorBondRow? bond, ValidatorSeatRow row, long height) =>
-            Holds(bond, row, height) && height >= AgedAt(bond!, row);
+            Holds(bond, row, height) && height >= AgedAt(bond!, height, row);
 
         /// <summary>Whether an address has a seat it has not asked to leave, or may have one by <paramref name="height"/>: its bond holds and is aged by then.</summary>
         internal static bool MaySitBy(string address, long height) =>
             Row(address) is { LeaveRequestedAtHeight: 0 } row && Qualifies(ValidatorBond.Row(address), row, height);
 
         /// <summary>The block from which a bond's stake is aged for a seat, counting from a return to public if that is later.</summary>
-        private static long AgedAt(ValidatorBondRow bond, ValidatorSeatRow row) =>
-            Math.Max(AgedAt(bond), row.PublicSinceHeight > 0 ? row.PublicSinceHeight + Globals.SeatAgeBlocks : 0);
+        private static long AgedAt(ValidatorBondRow bond, long height, ValidatorSeatRow? row = null)
+        {
+            // The anchor credits only the current bond. A return from S3C still needs the full public wait. An anchor that is not
+            // before the first seats credits nobody: every bond funded up to it would have a seat without waiting.
+            var byAnchor = height >= Globals.SeatAnchorAgeHeight && Globals.SeatAnchorHeight < Globals.SeatPopulationHeight
+                && bond.FundedSinceHeight <= Globals.SeatAnchorHeight;
+            var aged = byAnchor ? bond.FundedSinceHeight : bond.FundedSinceHeight + Globals.SeatAgeBlocks;
+            if (row is { PublicSinceHeight: > 0 }) return Math.Max(aged, row.PublicSinceHeight + Globals.SeatAgeBlocks);
+
+            // Keep the old queue's floor on replay. A credited funding height can predate block zero.
+            return row == null || byAnchor ? aged : Math.Max(0, aged);
+        }
 
         // ── Node start ──────────────────────────────────────────────────────────────────────────────────────
 

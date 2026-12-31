@@ -21,6 +21,13 @@ namespace VerifiedXCore.Models
         /// Bitcoin.Attestation.VaultLedgerStore.MoveAll); 0 before. Kept in the state it describes, as the forged-burn marker is.
         /// </summary>
         public long VaultLedgerMovedHeight { get; set; }
+
+        /// <summary>The last turn taken by delayed sends. A snapshot keeps it with the balances and the pending rows.</summary>
+        public long? ReserveSettledAt { get; set; }
+        public long? ReserveDueBefore { get; set; }
+        public string? AfterReserve { get; set; }
+        public string? AfterDelayedSend { get; set; }
+
         public static WorldTrei GetWorldTreiRecord()
         {
             var wTrei = DbContext.DB_WorldStateTrei.GetCollection<WorldTrei>(DbContext.RSRV_WSTATE_TREI);

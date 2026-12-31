@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// than its share, and a rebuild from the blocks, a restore from a snapshot taken on the way and a rewind come to the same rows.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class ReserveRecoveryInTurnTests : IDisposable
+    public partial class ReserveRecoveryInTurnTests : IDisposable
     {
         private const long Rule = 28, Sends = 26, Recovers = 30, Time = 1_800_000_000, BlockTime = 12;
         private const string Reserve = "xRBXreserveA11111111111111111111AA", Recovery = "RrecoveryA1111111111111111111111AA";
@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLast = Globals.LastBlock;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
+        private readonly long _priorSettlement = Globals.ReserveSettlementHeight;
         private readonly (long, long, long, long, long, long, long, long, long) _prior = Heights;
         private readonly List<Block> _blocks = new();
         private Action _seed = () => { };
@@ -60,6 +61,7 @@ namespace VerifiedXCore.Tests
             BlockRollbackUtility.StateWipedForTests = null;
             Close();
             Heights = _prior;
+            Globals.ReserveSettlementHeight = _priorSettlement;
             Globals.LastBlock = _priorLast;
             StateData.NoteStateAppliedThrough(_priorApplied);
             Globals.CustomPath = _priorCustomPath;

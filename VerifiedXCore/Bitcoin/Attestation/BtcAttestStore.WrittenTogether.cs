@@ -74,6 +74,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var (coin, previous) in _written) GiveBackLocks.CoinWritten(coin, previous);
                     NoteCommitted();
                     NoteWritten();
+                    // An admission can have kept the pre-commit figures at the same tip.
+                    foreach (var (coin, previous) in _written)
+                    {
+                        VaultFigureReads.TransferInputsChanged(_db, coin.SmartContractUID);
+                        if (previous != null && previous.SmartContractUID != coin.SmartContractUID)
+                            VaultFigureReads.TransferInputsChanged(_db, previous.SmartContractUID);
+                    }
                 }
                 _written.Clear();
             }
@@ -162,7 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _rows.Add(row);
                 _vaults.Add(row.SmartContractUID);
                 _chars += row.TxHex.Length + (long)CharsPerOutput * (row.Outputs.Count + row.Inputs.Count);
-                NoteWritten();
+                NoteWrittenNotOfCoins();
             }
 
             internal List<VaultPaymentRow> Take()

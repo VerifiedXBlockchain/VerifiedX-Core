@@ -195,8 +195,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static TokenizationV2Feature? FeatureOf(VaultDepositScriptRow key, HealthCount? count) =>
             count == null ? VBTCChainView.GetVault(key.SmartContractUID)?.Feature : count.Feature(key);
 
+        /// <summary>
+        /// Whether the key's vault is an S3C vault: as the key's row keeps it (recorded from Globals.KeyClassRecordedHeight; a vault's
+        /// code does not change once it is made), otherwise as the vault reads. Null when there is no vault to read.
+        /// </summary>
+        private static bool? ClassOf(VaultDepositScriptRow key, HealthCount? count) =>
+            !ReadEveryVaultForTests && key.S3C is { } kept ? kept : FeatureOf(key, count)?.IsS3C;
+
         internal static long HealthVaultReadsForTests => Interlocked.Read(ref _healthVaultReads);
         private static long _healthVaultReads;
+
+        /// <summary>Tests only: every key's vault is read for its class, whether or not the class can change what the key counts, and whatever its row keeps.</summary>
+        internal static bool ReadEveryVaultForTests;
 
         /// <summary>
         /// Which holders of vault keys count at one block, as <see cref="CheckHealth"/> counts them. It reads committed blocks and
@@ -252,21 +262,44 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return counts;
             }
 
-            /// <summary>Whether <paramref name="key"/> is an S3C vault's, read only from Globals.CeremonyLivenessHeight (below it the class changes nothing).</summary>
-            private bool S3C(VaultDepositScriptRow key) =>
-                _height >= Globals.CeremonyLivenessHeight && Feature(key)?.IsS3C == true;
+            private readonly Dictionary<string, bool> _classMatters = new(StringComparer.Ordinal);
+
+            /// <summary>
+            /// Whether a holder can count otherwise for an S3C key than for a public one (<see cref="IsHealthy"/>): only one that has
+            /// exited while the bonds apply, or one the seats heard from that is not active. For any other both take the same path.
+            /// Neither count is worked out for this: a holder's S3C count is worked out only for a key whose class is S3C.
+            /// </summary>
+            private bool ClassMatters(string address)
+            {
+                if (_classMatters.TryGetValue(address, out var matters)) return matters;
+                matters = (!_active.Contains(address) && _heard?.Contains(address) == true)
+                    || (VerifiedXCore.Services.ValidatorBond.Active(_height)
+                        && VerifiedXCore.Services.ValidatorBond.Row(address, _db) is { ExitHeight: not 0 });
+                return _classMatters[address] = matters;
+            }
+
+            /// <summary>Whether the key's vault is an S3C vault (<see cref="ClassOf(VaultDepositScriptRow, HealthCount?)"/>).</summary>
+            public bool? ClassOf(VaultDepositScriptRow key) => BtcVaultKeys.ClassOf(key, this);
+
+            /// <summary>
+            /// Whether <paramref name="key"/> counts as an S3C vault's, from Globals.CeremonyLivenessHeight (below it the class changes
+            /// nothing). Its class is asked for only when one of <paramref name="holders"/> counts otherwise by it: a key held by
+            /// none of those counts alike either way, and its vault is not read for it.
+            /// </summary>
+            private bool S3C(VaultDepositScriptRow key, List<string> holders) =>
+                _height >= Globals.CeremonyLivenessHeight && (ReadEveryVaultForTests || holders.Any(ClassMatters)) && ClassOf(key) == true;
 
             /// <summary>The holders of a current key that count: a holder asked to leave does not.</summary>
             public int Current(VaultDepositScriptRow key, List<string> holders)
             {
-                var s3c = S3C(key);
+                var s3c = S3C(key, holders);
                 return holders.Count(h => Counts(h, s3c) && !Leaving.Contains(h));
             }
 
             /// <summary>The holders of a retired key that count.</summary>
             public int Retired(VaultDepositScriptRow key, List<string> holders)
             {
-                var s3c = S3C(key);
+                var s3c = S3C(key, holders);
                 return holders.Count(h => Counts(h, s3c));
             }
         }
@@ -309,11 +342,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private HealthCount? _count;
             private readonly Dictionary<string, string?> _byVault = new(StringComparer.Ordinal);
 
+            // From Globals.KeyClassRecordedHeight the block's start counts some of the keys only (CountHealthSlice): those after this
+            // script, through that one (null: to the last). Null when the block counts none, or its start has already counted.
+            private readonly (string After, string? Through)? _slice;
+
             public CannotSignAt(long atHeight, LiteDatabase? db = null)
             {
                 _atHeight = atHeight;
                 _db = db;
-                _countsAtThisBlock = atHeight >= Globals.CheckBlockHealthHeight && BtcAttestRules.Recording(atHeight) && IsHealthCheckBlock(atHeight);
+                _countsAtThisBlock = atHeight >= Globals.CheckBlockHealthHeight && BtcAttestRules.Recording(atHeight)
+                    && (atHeight >= Globals.KeyClassRecordedHeight ? (_slice = SliceCountedAt(atHeight, db)) != null : IsHealthCheckBlock(atHeight));
+            }
+
+            private bool CountedHere(VaultDepositScriptRow key)
+            {
+                if (_slice is not { } slice) return true;
+                var collation = (_db ?? BtcAttestStore.Db).Collation;
+                return collation.Compare(key.ScriptHex, slice.After) > 0 && (slice.Through == null || collation.Compare(key.ScriptHex, slice.Through) <= 0);
             }
 
             /// <summary>Why nothing new may be debited for the vault's Bitcoin in the block; null when its key can sign.</summary>
@@ -329,7 +374,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var key = _db == null ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, _db); // once per vault in a check
                 if (key == null) return null;
                 var healthy = key.HealthyHolders;
-                if (_countsAtThisBlock && HealthyHoldersWith(key, _count ??= new HealthCount(_atHeight, _db), _atHeight) is { } counted)
+                if (_countsAtThisBlock && CountedHere(key) && HealthyHoldersWith(key, _count ??= new HealthCount(_atHeight, _db), _atHeight) is { } counted)
                     healthy = counted;
                 return CannotSignWith(scUID, key, healthy, _count);
             }
@@ -338,25 +383,198 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Every <see cref="HealthCheckBlocks"/> blocks: how many holders of each vault's current key still count, and whether the key is
         /// due for replacement. The registry and the bonds read committed blocks and state only, so every node writes the
-        /// same. A row is written only when what it says changes.
+        /// same. A row is written only when what it says changes. Below Globals.KeyClassRecordedHeight; from it the count goes
+        /// through the keys a bounded number a block (<see cref="CountHealthSlice"/>).
         /// </summary>
         public static void CheckHealth(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
         {
-            var rooms = SeatRooms.For(vfxHeight, db);
-            var count = new HealthCount(vfxHeight, db);
-            var stagger = rooms?.StaggerPick(db, count);
-            var leaving = count.Leaving;
+            var judge = new HealthJudge(vfxHeight, db, blockTimestamp);
+            judge.Stagger = judge.Rooms?.StaggerPick(db, judge.Count);
+            foreach (var key in Counted((db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                         .Find(x => x.RetiredAtVfxHeight == 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList()))
+                judge.Current(key);
+
+            // From the height retired keys are counted too: retired, a key kept the count it had, and the coins under it (its
+            // sweep not yet spent, or a payment made to its address since) went on backing the vault's vBTC after too few of
+            // its holders were left to move them. The mark does not depend on the coins, so a payment to an emptied key is
+            // left out from the block it is credited in.
+            if (vfxHeight >= Globals.RetiredKeyHealthHeight)
+                foreach (var key in Counted((db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                             .Find(x => x.RetiredAtVfxHeight > 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList()))
+                    judge.Retired(key);
+            judge.SaveChanges();
+        }
+
+        private static List<VaultDepositScriptRow> Counted(List<VaultDepositScriptRow> rows)
+        {
+            Interlocked.Add(ref _healthRowsRead, rows.Count);
+            return rows;
+        }
+
+        /// <summary>
+        /// The most key rows, current and retired, one block's count goes through from Globals.KeyClassRecordedHeight. Read and judged
+        /// with nothing to write, a row takes about 10 to 25 microseconds (4 to 60 holders, Release): a block's count stays near
+        /// 25 ms however many keys the chain has. A count of every key takes the keys / this many blocks.
+        /// </summary>
+        public const int HealthRowsPerBlock = 1_000;
+        /// <summary>Tests only: another number of rows a block.</summary>
+        internal static int? HealthRowsPerBlockForTests;
+        private static int RowsPerBlock => HealthRowsPerBlockForTests ?? HealthRowsPerBlock;
+        internal static long HealthRowsReadForTests => Interlocked.Read(ref _healthRowsRead);
+        private static long _healthRowsRead;
+
+        /// <summary>The key rows after <paramref name="after"/> in script order (the store's), one more than a block counts.</summary>
+        private static List<VaultDepositScriptRow> RowsAfter(string after, LiteDatabase? db)
+        {
+            var rows = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(VerifiedXCore.Data.DbQuery.GT("_id", after), 0, RowsPerBlock + 1).ToList();
+            Interlocked.Add(ref _healthRowsRead, rows.Count);
+            return rows;
+        }
+
+        /// <summary>
+        /// Node-local: the last key the block counts after a script, kept while no key row is written and the store's writes are not
+        /// committed (a written stamp can be seen before its rows are).
+        /// </summary>
+        private static (LiteDatabase Db, long Version, long Commits, string After, int Rows, string? Through)? _sliceEnd;
+        private static readonly object _sliceEndGate = new();
+
+        /// <summary>
+        /// Which keys the start of the block at <paramref name="height"/> counts, from Globals.KeyClassRecordedHeight
+        /// (<see cref="CountHealthSlice"/>), read from the state before it: those after one script through another (null: to the last).
+        /// Null when it counts none, and once its start has counted (the rows then hold what it counted).
+        /// </summary>
+        internal static (string After, string? Through)? SliceCountedAt(long height, LiteDatabase? db = null)
+        {
+            var pass = BtcAttestStore.GetMeta(db)?.Health;
+            if (pass != null && pass.At == height) return null;
+            var under = pass is { Since: > 0 };
+            if (!under && !IsHealthCheckBlock(height)) return null;
+            var after = under ? pass!.After ?? "" : "";
+            var d = db ?? BtcAttestStore.Db;
+            lock (_sliceEndGate)
+            {
+                var (version, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the rows
+                if (_sliceEnd is { } kept && ReferenceEquals(kept.Db, d) && kept.Version == version && kept.Commits == commits && kept.After == after && kept.Rows == RowsPerBlock)
+                    return (after, kept.Through);
+                var rows = RowsAfter(after, db);
+                var through = rows.Count <= RowsPerBlock ? null : rows[RowsPerBlock - 1].ScriptHex;
+                _sliceEnd = (d, version, commits, after, RowsPerBlock, through);
+                return (after, through);
+            }
+        }
+
+        /// <summary>
+        /// From Globals.KeyClassRecordedHeight, at the start of every block: the count of the keys' holders, a bounded part a block. A
+        /// count begins in a block that counts the keys (<see cref="IsHealthCheckBlock"/>) when none is under way, and goes through
+        /// every key row, current and retired, in script order, <see cref="HealthRowsPerBlock"/> a block, from its first block on; it
+        /// ends in the block that reaches the last row, and the next begins at the next such block after it. Each key is judged as
+        /// <see cref="CheckHealth"/> judges it, with the holders and seats of the block that counts it, and is written (its count, its
+        /// due or stranded mark) in that block. A key recorded behind the place is counted in the next count. The key off the pair to
+        /// fall due (the stagger pick) is the one the count before found, as its blocks left the keys (none in the first count that
+        /// takes more than a block); a count that goes through every key in its first block picks as CheckHealth does. Where it has
+        /// got to is kept in the state (AttestationMetaRow.Health). With more than HealthCheckBlocks x HealthRowsPerBlock rows a count
+        /// takes longer than the blocks between two check blocks, and the next begins at the first check block after it ends.
+        /// </summary>
+        public static void CountHealthSlice(long vfxHeight, LiteDatabase? db = null, long blockTimestamp = 0)
+        {
+            var meta = BtcAttestStore.GetMeta(db);
+            if (meta == null) return;
+            var pass = meta.Health ?? new HealthPass();
+            var under = pass.Since > 0;
+            if (!under && !IsHealthCheckBlock(vfxHeight)) return;
+            if (!under) (pass.Since, pass.After, pass.PickHeld, pass.PickBest, pass.PickBestRoom) = (vfxHeight, null, false, null, 0);
+            var rows = RowsAfter(pass.After ?? "", db);
+            var last = rows.Count <= RowsPerBlock;
+            if (!last) rows.RemoveAt(rows.Count - 1);
+            var judge = new HealthJudge(vfxHeight, db, blockTimestamp);
+            judge.Stagger = pass.Pick;
+            if (!under && last && judge.Rooms is { } every)
+            {
+                // Every key in this block: picked from them as they are before any is judged, as CheckHealth picks.
+                var now = new HealthPass();
+                foreach (var key in rows.Where(k => k.RetiredAtVfxHeight == 0)) Seen(now, key, every, judge.Count, vfxHeight);
+                judge.Stagger = now.PickHeld ? null : now.PickBest;
+            }
+            foreach (var key in rows)
+            {
+                if (key.RetiredAtVfxHeight == 0) judge.Current(key);
+                else if (vfxHeight >= Globals.RetiredKeyHealthHeight) judge.Retired(key);
+            }
+            judge.SaveChanges();
+            // What the next count picks, from these keys as this block left them: one it made due holds the pick back.
+            if (judge.Rooms is { } rooms)
+                foreach (var key in rows.Where(k => k.RetiredAtVfxHeight == 0)) Seen(pass, key, rooms, judge.Count, vfxHeight);
+            pass.At = vfxHeight;
+            if (last)
+            {
+                pass.Pick = pass.PickHeld ? null : pass.PickBest;
+                (pass.Since, pass.After, pass.PickHeld, pass.PickBest, pass.PickBestRoom) = (0, null, false, null, 0);
+            }
+            else pass.After = rows[^1].ScriptHex;
+            meta.Health = pass;
+            BtcAttestStore.SaveMeta(meta, db);
+        }
+
+        /// <summary>A current key, as <see cref="SeatRooms.StaggerPick"/> looks at it, added to what the count has found for the pick.</summary>
+        private static void Seen(HealthPass pass, VaultDepositScriptRow key, SeatRooms rooms, HealthCount count, long height)
+        {
+            var holders = HoldersOf(key, count);
+            var threshold = ThresholdOf(key, count);
+            if (holders.Count == 0 || threshold <= 0 || !SeatRooms.OffThePair(holders, threshold) || count.ClassOf(key) == true) return;
+            if (key.RekeyDueSinceVfxHeight > 0)
+            {
+                if (height < Globals.StaggerMoveOnHeight || height - key.RekeyDueSinceVfxHeight < Globals.RekeyBudgetBlocks) pass.PickHeld = true;
+                return;
+            }
+            var room = rooms.Room(holders, threshold);
+            if (pass.PickBest == null || room < pass.PickBestRoom || (room == pass.PickBestRoom && string.CompareOrdinal(key.ScriptHex, pass.PickBest) < 0))
+                (pass.PickBest, pass.PickBestRoom) = (key.ScriptHex, room);
+        }
+
+        /// <summary>What one block's count of the keys judges a key by, and what it writes on it.</summary>
+        private sealed class HealthJudge
+        {
+            private readonly long _height;
+            private readonly LiteDatabase? _db;
+            private readonly long _timestamp;
+            public SeatRooms? Rooms { get; }
+            public HealthCount Count { get; }
+            /// <summary>The key off the pair to fall due now (<see cref="SeatRooms.StaggerPick"/>), as the count was given it.</summary>
+            public string? Stagger { get; set; }
             // Who a re-key ceremony at this block could include, as a re-key here is judged (Refusal): saved on each key that
             // falls due in it, from Globals.ReplacedKeyCoinsHeight. Worked out once, only if a key falls due.
-            List<string>? eligibleNow = null;
-            List<string> EligibleNow() => eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, vfxHeight,
-                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1), vfxHeight, db)));
-            foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
-                         .Find(x => x.RetiredAtVfxHeight == 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList())
+            private List<string>? _eligibleNow;
+
+            public HealthJudge(long height, LiteDatabase? db, long timestamp)
             {
+                (_height, _db, _timestamp) = (height, db, timestamp);
+                Rooms = SeatRooms.For(height, db);
+                Count = new HealthCount(height, db);
+            }
+
+            private List<string> EligibleNow() => _eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, _height,
+                () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(_height - 1), _height, _db)));
+
+            // A count changes no holder list or creation or retirement height. Finish all exited holders'
+            // bond checks before a save invalidates the index that answers FirstBlockNotListing.
+            private readonly List<(VaultDepositScriptRow Key, string? Message)> _changes = new();
+
+            public void SaveChanges()
+            {
+                foreach (var (key, message) in _changes)
+                {
+                    BtcAttestStore.SaveScript(key, _db);
+                    if (message != null) SCLogUtility.Log(message, "BtcVaultKeys.CheckHealth()");
+                }
+            }
+
+            /// <summary>Counts a current key, marks it due or not, and queues it for saving when that changes.</summary>
+            public void Current(VaultDepositScriptRow key)
+            {
+                var (vfxHeight, count, rooms, leaving) = (_height, Count, Rooms, Count.Leaving);
                 var holders = HoldersOf(key, count);
                 var threshold = ThresholdOf(key, count);
-                if (holders.Count == 0 || threshold <= 0) continue;
+                if (holders.Count == 0 || threshold <= 0) return;
                 var healthy = count.Current(key, holders);
                 var due = healthy < threshold + SpareBeforeRekey(holders.Count, threshold)
                     || (leaving.Count > 0 && holders.Any(leaving.Contains))
@@ -365,7 +583,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     || (FrostDkgAttestation.KeyFloorActive(vfxHeight) && BelowFloor(key, holders.Count, threshold, vfxHeight, count)
                         && (rooms == null || !SeatRooms.OffThePair(holders, threshold)))
                     || (rooms == null && AbovePair(key, holders.Count, threshold, vfxHeight, count))
-                    || (rooms != null && rooms.Due(key, holders, threshold, stagger, count));
+                    || (rooms != null && rooms.Due(key, holders, threshold, Stagger, count));
                 if (!due && key.RekeyDueSinceVfxHeight > 0 && healthy < holders.Count) due = true; // once due, due until replaced
                 if (!due && key.MoveRequestedAtVfxHeight > 0 && key.RekeyDueSinceVfxHeight > 0) due = true; // its owner asked to move it
                 var dueSince = due ? (key.RekeyDueSinceVfxHeight > 0 ? key.RekeyDueSinceVfxHeight : vfxHeight) : 0;
@@ -374,41 +592,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A key already due with no time kept (it fell due before RekeyDueTimeHeight) takes this block's time from
                 // RekeyDueTimeBackfillHeight: its re-key's ceremony was otherwise held to no lower bound on any node.
                 var dueTime = !due ? 0 : key.RekeyDueSinceVfxHeight > 0
-                    ? (key.RekeyDueSinceTimestamp == 0 && vfxHeight >= Globals.RekeyDueTimeBackfillHeight && vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : key.RekeyDueSinceTimestamp)
-                    : vfxHeight >= Globals.RekeyDueTimeHeight ? blockTimestamp : 0;
-                if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) continue;
+                    ? (key.RekeyDueSinceTimestamp == 0 && vfxHeight >= Globals.RekeyDueTimeBackfillHeight && vfxHeight >= Globals.RekeyDueTimeHeight ? _timestamp : key.RekeyDueSinceTimestamp)
+                    : vfxHeight >= Globals.RekeyDueTimeHeight ? _timestamp : 0;
+                if (key.HealthyHolders == healthy && key.RekeyDueSinceVfxHeight == dueSince && key.RekeyDueSinceTimestamp == dueTime) return;
                 key.HealthyHolders = healthy;
                 key.HealthCheckedAtVfxHeight = vfxHeight;
                 if (dueSince == 0) key.EligibleWhenDue = null;
                 else if (key.RekeyDueSinceVfxHeight == 0 && vfxHeight >= Globals.ReplacedKeyCoinsHeight) key.EligibleWhenDue = EligibleNow();
                 key.RekeyDueSinceVfxHeight = dueSince;
                 key.RekeyDueSinceTimestamp = dueTime;
-                BtcAttestStore.SaveScript(key, db);
-                if (due)
-                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due.", "BtcVaultKeys.CheckHealth()");
+                _changes.Add((key, due ? $"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due." : null));
             }
 
-            // From the height retired keys are counted too: retired, a key kept the count it had, and the coins under it (its
-            // sweep not yet spent, or a payment made to its address since) went on backing the vault's vBTC after too few of
-            // its holders were left to move them. The mark does not depend on the coins, so a payment to an emptied key is
-            // left out from the block it is credited in.
-            if (vfxHeight < Globals.RetiredKeyHealthHeight) return;
-            foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
-                         .Find(x => x.RetiredAtVfxHeight > 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList())
+            /// <summary>Counts a retired key, marks it stranded or not, and queues it for saving when that changes.</summary>
+            public void Retired(VaultDepositScriptRow key)
             {
-                var holders = HoldersOf(key, count);
-                var threshold = ThresholdOf(key, count);
-                if (holders.Count == 0 || threshold <= 0) continue;
-                var healthy = count.Retired(key, holders);
+                var holders = HoldersOf(key, Count);
+                var threshold = ThresholdOf(key, Count);
+                if (holders.Count == 0 || threshold <= 0) return;
+                var healthy = Count.Retired(key, holders);
                 var stranded = healthy < threshold;
-                var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : vfxHeight) : 0;
-                if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) continue;
+                var since = stranded ? (key.StrandedSinceVfxHeight > 0 ? key.StrandedSinceVfxHeight : _height) : 0;
+                if (key.HealthyHolders == healthy && key.StrandedSinceVfxHeight == since) return;
                 key.HealthyHolders = healthy;
-                key.HealthCheckedAtVfxHeight = vfxHeight;
+                key.HealthCheckedAtVfxHeight = _height;
                 key.StrandedSinceVfxHeight = since;
-                BtcAttestStore.SaveScript(key, db);
-                if (stranded)
-                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC.", "BtcVaultKeys.CheckHealth()");
+                _changes.Add((key, stranded ? $"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC." : null));
             }
         }
 
@@ -506,9 +715,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             public string? StaggerPick(LiteDatabase? db, HealthCount count)
             {
+                // The class is asked for only for a key off the pair: one on it is never picked, whatever its class.
                 var offPair = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.RetiredAtVfxHeight == 0)
-                    .Where(k => count.Feature(k)?.IsS3C != true).Select(k => (Key: k, Holders: HoldersOf(k, count), Threshold: ThresholdOf(k, count)))
-                    .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold)).ToList();
+                    .Where(k => !ReadEveryVaultForTests || count.ClassOf(k) != true)
+                    .Select(k => (Key: k, Holders: HoldersOf(k, count), Threshold: ThresholdOf(k, count)))
+                    .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold) && count.ClassOf(x.Key) != true).ToList();
                 var movesOn = _height >= Globals.StaggerMoveOnHeight;
                 if (offPair.Any(x => x.Key.RekeyDueSinceVfxHeight > 0 && (!movesOn || _height - x.Key.RekeyDueSinceVfxHeight < Globals.RekeyBudgetBlocks))) return null;
                 return offPair.Where(x => x.Key.RekeyDueSinceVfxHeight == 0)
@@ -516,9 +727,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary>Whether a current key is due under the rooms rule or the move to the pair.</summary>
-            public bool Due(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick, HealthCount count)
+            /// <remarks>An S3C vault's key is never due under it; its class is asked for only when the key would otherwise be.</remarks>
+            public bool Due(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick, HealthCount count) =>
+                (!ReadEveryVaultForTests || count.ClassOf(key) != true)
+                && DueIfPublic(key, holders, threshold, staggerPick) && count.ClassOf(key) != true;
+
+            private bool DueIfPublic(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick)
             {
-                if (count.Feature(key)?.IsS3C == true) return false;
                 if (Room(holders, threshold) <= Spare) return true;
                 if (!OffThePair(holders, threshold)) return false;
                 // Once picked, due until replaced: the pick moves on only when no key off the pair is due (from
@@ -648,23 +863,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && (height - b.ExitHeight == UnsweptResponseBlocks || height - b.ExitHeight == UnsweptPublishBlocks));
 
         /// <summary>
-        /// Every address that holds a share of a key not yet swept: a vault's current key, or a retired key with coins still
-        /// held under it. A seat that asked to leave is served its exit point once it is in none of them (Globals.MigrateFirstHeight).
+        /// Those of <paramref name="asked"/> that hold a share of a key not yet swept: a vault's current key, or a retired key with
+        /// coins still held under it. A seat that asked to leave is served its exit point once it is in none of them
+        /// (Globals.MigrateFirstHeight). The keys come from the index, and which of the retired ones still have coins from the
+        /// amounts kept per key: no coin is read.
         /// </summary>
-        public static HashSet<string> HoldersOfUnswept(LiteDatabase? db = null)
+        public static HashSet<string> HoldersOfUnswept(IReadOnlyCollection<string> asked, LiteDatabase? db = null)
         {
-            var holders = new HashSet<string>(StringComparer.Ordinal);
-            // A vault's coins are read once for all its retired keys.
-            foreach (var vault in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().GroupBy(k => k.SmartContractUID))
-            {
-                var retired = vault.Where(k => k.RetiredAtVfxHeight > 0).ToList();
-                var held = retired.Count == 0 ? new Dictionary<string, long>() : HeldByKey(vault.Key, retired, db);
-                foreach (var key in vault)
-                    if (key.RetiredAtVfxHeight == 0 || (held.TryGetValue(key.ScriptHex, out var sats) && sats > 0))
-                        holders.UnionWith(Holders(key));
-            }
+            var store = db ?? BtcAttestStore.Db;
+            var left = asked.ToHashSet(StringComparer.Ordinal);
+            var keys = KeyHolderIndex.Of(store).KeysOf(left);
+            var holders = keys.Where(k => !k.Retired).SelectMany(k => k.Holders).Where(left.Contains).ToHashSet(StringComparer.Ordinal);
+            left.ExceptWith(holders);
+            holders.UnionWith(BtcAttestStore.HoldersWithCoins(left, keys.Where(k => k.Retired && k.Holders.Any(left.Contains)).ToList(), store));
             return holders;
         }
+
+        /// <summary>A key and all its holders, as the index keeps them.</summary>
+        internal readonly record struct ListedKey(string Vault, string Script, bool Retired, IReadOnlyCollection<string> Holders);
 
         /// <summary>
         /// The first block at or above <paramref name="from"/> as of whose parent no vault's current key lists
@@ -682,9 +898,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Whether each block from <paramref name="from"/> through <paramref name="through"/> had a current key that lists
+        /// <paramref name="address"/>, as <see cref="FirstBlockNotListing"/> tells. The keys a block saves are current or retired from the
+        /// block after it on, so while a block is applied this is answered without bringing the index up to date for each of them.
+        /// </summary>
+        public static bool ListedThrough(string address, long from, long through, LiteDatabase? db = null)
+        {
+            if (from > through) return true;
+            var store = db ?? BtcAttestStore.Db;
+            return (KeyHolderIndex.SameThrough(store, through) ?? KeyHolderIndex.Of(store)).FirstGap(address, from, through + 1) > through;
+        }
+
+        /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
         /// database and kept until the store reports a key change, so <see cref="FirstBlockNotListing"/> does not read every key for every exited
-        /// bond. Node-local: it answers exactly as reading the rows does.
+        /// bond. After keys saved one at a time (<see cref="BtcAttestStore.SaveScript"/>) only their rows are read again; after any
+        /// other change every row is. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
         {
@@ -808,6 +1037,50 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private (long Writes, long ReplacedHeight) _version;
             private Dictionary<string, string> _due = new(StringComparer.Ordinal);
 
+            /// <summary>
+            /// What is kept of a key's row. <see cref="Last"/> is long.MaxValue for a key not retired, and below <see cref="First"/>
+            /// for one made on another branch, recorded retired: current for no block. <see cref="Names"/> are those
+            /// <see cref="HoldersToKeep"/> gives, null for a first key recorded without holders (its contract is asked each time).
+            /// <see cref="LargeList"/>: the row lists more than those are taken from as they stand.
+            /// </summary>
+            private sealed record Kept(string Script, string Vault, long First, long Last, string? DueHex, string[]? Names, bool LargeList)
+            {
+                public IEnumerable<string> HoldersNow => Names ?? HoldersToKeep(Holders(new VaultDepositScriptRow { SmartContractUID = Vault }));
+            }
+
+            // Every key, in the order the rows are read, and one copy of each name in them (only a build touches the names).
+            private Kept[] _keys = Array.Empty<Kept>();
+            private HashSet<string> _names = new(StringComparer.Ordinal);
+
+            private static Kept Keep(VaultDepositScriptRow key, HashSet<string> names)
+            {
+                string One(string name)
+                {
+                    if (names.TryGetValue(name, out var kept)) return kept;
+                    names.Add(name);
+                    return name;
+                }
+                return new Kept(key.ScriptHex, key.SmartContractUID, key.CreatedAtVfxHeight + 1,
+                    key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight,
+                    key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0 ? NextKeyHex(key) : null,
+                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(One).ToArray() : null,
+                    key.Holders?.Count > FrostDkgAttestation.MaxParticipants);
+            }
+
+            /// <summary>The keys, current or retired, that list one of <paramref name="addresses"/>, each once with all its holders.</summary>
+            internal List<ListedKey> KeysOf(HashSet<string> addresses) =>
+                _keys.Select(k => new ListedKey(k.Vault, k.Script, k.Last != long.MaxValue, k.Names ?? k.HoldersNow.ToArray()))
+                    .Where(k => k.Holders.Any(addresses.Contains)).ToList();
+
+            /// <summary>The holders of every key, current or retired, also of one that was current for no block.</summary>
+            internal HashSet<string> Everyone()
+            {
+                var all = new HashSet<string>(Listing.Keys, StringComparer.Ordinal);
+                foreach (var key in _keys)
+                    if (key.Names == null || key.First > key.Last) all.UnionWith(key.HoldersNow);
+                return all;
+            }
+
             internal static string? DueVault(string hex, LiteDatabase db)
             {
                 if (Shared(db) is { } index) return index._due.GetValueOrDefault(hex);
@@ -818,18 +1091,201 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return null;
             }
 
+            // A withdrawal can name any key, even one whose listing covered no block. A first
+            // key without recorded holders still asks its contract, which can change independently.
+            private sealed class VaultHolders
+            {
+                public readonly HashSet<string> Recorded;
+                public HashSet<string>? Contracts;
+                public bool LargeList;
+
+                public VaultHolders() => Recorded = new(StringComparer.Ordinal);
+                public VaultHolders(VaultHolders of) => (Recorded, Contracts, LargeList) =
+                    (new(of.Recorded, StringComparer.Ordinal), of.Contracts == null ? null : new(of.Contracts, StringComparer.Ordinal), of.LargeList);
+
+                public void Add(Kept key)
+                {
+                    if (key.Names == null) (Contracts ??= new(StringComparer.Ordinal)).Add(key.Vault);
+                    else Recorded.UnionWith(key.Names);
+                    LargeList |= key.LargeList;
+                }
+            }
+
+            private Dictionary<string, VaultHolders>? _vaults;
+
+            private static Dictionary<string, VaultHolders> VaultsOf(IEnumerable<Kept> keys, LiteDatabase db)
+            {
+                var vaults = new Dictionary<string, VaultHolders>(StringComparer.Create(db.Collation.Culture, db.Collation.SortOptions));
+                foreach (var key in keys)
+                {
+                    if (string.IsNullOrEmpty(key.Vault)) continue;
+                    if (!vaults.TryGetValue(key.Vault, out var holders)) vaults[key.Vault] = holders = new VaultHolders();
+                    holders.Add(key);
+                }
+                return vaults;
+            }
+
+            /// <summary>These vaults with the keys <paramref name="added"/> too; the vaults given stay as they are, for readers that still hold them.</summary>
+            private static Dictionary<string, VaultHolders> VaultsWith(Dictionary<string, VaultHolders> vaults, List<Kept> added)
+            {
+                if (added.Count == 0) return vaults;
+                var now = new Dictionary<string, VaultHolders>(vaults, vaults.Comparer);
+                foreach (var key in added.Where(k => !string.IsNullOrEmpty(k.Vault)))
+                {
+                    // Its own copy at the first of its keys; later ones go to that.
+                    var before = vaults.GetValueOrDefault(key.Vault);
+                    if (!now.TryGetValue(key.Vault, out var holders) || ReferenceEquals(holders, before))
+                        now[key.Vault] = holders = before == null ? new VaultHolders() : new VaultHolders(before);
+                    holders.Add(key);
+                }
+                return now;
+            }
+
+            internal static bool HoldsIn(string vault, string address, LiteDatabase db)
+            {
+                if (string.IsNullOrEmpty(vault)) return false;
+                if (Shared(db)?._vaults is { } vaults)
+                {
+                    if (!vaults.TryGetValue(vault, out var names)) return false;
+                    if (names.Recorded.Contains(address)) return true;
+                    // HoldersToKeep omits long names and non-addresses in oversized lists.
+                    if (address.Length <= FrostDkgAttestation.MaxNameChars && (!names.LargeList || AddressValidateUtility.IsAddressAmongNames(address)))
+                        return names.Contracts?.Any(uid => Holders(new VaultDepositScriptRow { SmartContractUID = uid }).Contains(address)) == true;
+                }
+                var rows = ReferenceEquals(db, BtcAttestStore.Db) ? VaultKeyCheckReads.Rows(vault) : BtcAttestStore.ScriptRowsForVault(vault, db);
+                return rows.Any(key => Holders(key).Contains(address));
+            }
+
             private sealed class Slot
             {
                 public KeyHolderIndex? Index;
                 public bool Building;
                 public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
+
+                // The keys saved one at a time from one revision of the rows to another, with no other write between, and the
+                // revision each was last saved at.
+                private readonly Dictionary<string, long> _saved = new(StringComparer.Ordinal);
+                private long _from, _to;
+
+                /// <summary>What the keys saved since an index was made are known to leave as it was (<see cref="SameThrough(LiteDatabase, long)"/>).</summary>
+                public Compared? Same;
+
+                /// <summary>A key was saved, which alone moved the rows on from <paramref name="before"/> to <paramref name="after"/>.</summary>
+                public void Save(string script, long before, long after)
+                {
+                    lock (_saved)
+                    {
+                        if (_to != before || _saved.Count >= MostSavedApart)
+                        {
+                            _saved.Clear();
+                            _from = before;
+                        }
+                        _saved[script] = _to = after;
+                    }
+                }
+
+                /// <summary>Those of the keys saved since the index of revision <paramref name="from"/> that were saved after <paramref name="read"/>; null as in <see cref="SavedBetween"/>.</summary>
+                public string[]? SavedAfter(long read, long from, long to)
+                {
+                    lock (_saved)
+                        return _from > from || _to != to ? null : _saved.Where(s => s.Value > read).Select(s => s.Key).ToArray();
+                }
+
+                /// <summary>The keys saved since the index of revision <paramref name="from"/>; null when something else may have written them too.</summary>
+                public string[]? SavedBetween(long from, long to)
+                {
+                    lock (_saved)
+                    {
+                        if (_from > from || _to != to) return null;
+                        foreach (var (script, at) in _saved)
+                            if (at <= from) _saved.Remove(script); // that index has them
+                        _from = from;
+                        return _saved.Keys.ToArray();
+                    }
+                }
             }
+
+            /// <summary>The keys saved from the index of revision <see cref="From"/> up to revision <see cref="Read"/> are current for the same blocks as in it through block <see cref="Through"/>.</summary>
+            private sealed record Compared(long From, long Read, long Through);
+
+            /// <summary>
+            /// The last index made, when it still tells who is listed for every block through <paramref name="through"/>: each key
+            /// saved since is read and compared with what the index has of it. Null when one of them differs there, or anything else
+            /// was written; the index is brought up to date then (<see cref="Of"/>).
+            /// </summary>
+            internal static KeyHolderIndex? SameThrough(LiteDatabase db, long through)
+            {
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes
+                    || writes.TransactionWrite.Value.HasValue || writes.Pending) return null;
+                var version = writes.Version;
+                if (Volatile.Read(ref slot.Index) is not { } index) return null;
+                var from = index._version.Writes;
+                if (from == version) return index;
+                var same = Volatile.Read(ref slot.Same) is { } known && known.From == from && known.Read <= version ? known : new Compared(from, from, long.MaxValue);
+                if (same.Through < through) return null;
+                if (same.Read != version)
+                {
+                    if (slot.SavedAfter(same.Read, from, version) is not { } saved) return null;
+                    var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+                    var last = same.Through;
+                    foreach (var script in saved)
+                    {
+                        if (rows.FindById(script) is not { } row) return null;
+                        last = Math.Min(last, index.SameThrough(Keep(row, new HashSet<string>(StringComparer.Ordinal)), db));
+                    }
+                    // Rows read while another write came are not all of one moment.
+                    if (writes.Pending || writes.Version != version) return null;
+                    Volatile.Write(ref slot.Same, same = new Compared(from, version, last));
+                }
+                return same.Through >= through ? index : null;
+            }
+
+            /// <summary>The last block through which a key is current for the same blocks, with the same holders, as in this index.</summary>
+            private long SameThrough(Kept now, LiteDatabase db)
+            {
+                static long Before(Kept key) => key.First > key.Last ? long.MaxValue : key.First - 1; // current for no block: listed for none
+                var at = Array.BinarySearch(_keys, now, ByScript(db));
+                if (at < 0) return Before(now);
+                var was = _keys[at];
+                if (was.First == now.First && was.Vault == now.Vault && SameNames(was, now))
+                    return was.Last == now.Last ? long.MaxValue : Math.Min(was.Last, now.Last);
+                return Math.Min(Before(was), Before(now));
+            }
+
+            private static IComparer<Kept> ByScript(LiteDatabase db) => Comparer<Kept>.Create((a, b) => db.Collation.Compare(a.Script, b.Script)); // as the rows are read
+
+            private static bool SameNames(Kept a, Kept b) => (a.Names == null) == (b.Names == null) && (a.Names ?? Array.Empty<string>()).SequenceEqual(b.Names ?? Array.Empty<string>());
+
+            private static long _made;
+            /// <summary>Tests only: how many indexes were made, from every row or from the one before.</summary>
+            internal static long MadeForTests => Interlocked.Read(ref _made);
+
+            /// <summary>The most keys saved one at a time whose rows are read again by themselves; after more every row is.</summary>
+            internal const int MostSavedApart = 4_096;
+
+            /// <summary>The revision of the key rows before a key is saved; null when a save there is not followed (<see cref="Saved"/>).</summary>
+            internal static long? BeforeSave(LiteDatabase? db) =>
+                db != null && Slots.TryGetValue(db, out var slot) && slot.Writes is { } writes && !writes.TransactionWrite.Value.HasValue
+                    ? writes.Version : null;
+
+            /// <summary>
+            /// Notes a key saved, unless any other write moved the rows on meanwhile. The save itself moves them on by one, and once
+            /// more at the end of a transaction of its own (StoreRoom.CollectionRevision): which of the two it was has to be known, or
+            /// another write beside a save without a transaction would pass for that end.
+            /// </summary>
+            internal static void Saved(LiteDatabase db, string script, long? before, bool ownTransaction)
+            {
+                if (before is not { } from) return;
+                var after = from + (ownTransaction ? 2 : 1);
+                if (Slots.TryGetValue(db, out var slot) && slot.Writes?.Version == after) slot.Save(script, from, after);
+            }
+
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
 
             internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision writes) =>
                 Slots.GetValue(db, _ => new Slot()).Writes = writes;
 
-            /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
+            /// <summary>The index of this database's key rows as they stand, brought up to date when they have changed since the last.</summary>
             internal static KeyHolderIndex Of(LiteDatabase db) =>
                 Shared(db) ?? Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
 
@@ -864,9 +1320,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 try
                 {
-                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                    if (!writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight))
-                        Volatile.Write(ref slot.Index, index);
+                    bool Unchanged() => !writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight);
+                    index = index != null && index._version.ReplacedHeight == version.Item2
+                        && slot.SavedBetween(index._version.Writes, version.Item1) is { } saved ? index.With(saved, db, version) : null;
+                    // Rows read one by one while another write came are not all of one moment: read every row then.
+                    if (index == null || !Unchanged())
+                        index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version, db);
+                    if (Unchanged()) Volatile.Write(ref slot.Index, index);
                     return index;
                 }
                 finally
@@ -879,53 +1339,93 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> rows, (long Writes, long ReplacedHeight) version, LiteDatabase? db = null)
             {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                var keys = rows.Select(r => Keep(r, names)).ToArray();
+                return From(keys, names, version, db == null ? null : VaultsOf(keys, db));
+            }
+
+            /// <summary>This index with the rows of the keys <paramref name="saved"/> read again; null when one of them is gone.</summary>
+            private KeyHolderIndex? With(string[] saved, LiteDatabase db, (long Writes, long ReplacedHeight) version)
+            {
+                var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+                var keys = _keys.ToList();
+                var order = ByScript(db);
+                var changed = new HashSet<string>(StringComparer.Ordinal);
+                var added = new List<Kept>();
+                var sameHolders = true; // of every key there was: a vault's holders only grow by the keys added
+                foreach (var script in saved)
+                {
+                    if (rows.FindById(script) is not { } row) return null;
+                    var now = Keep(row, _names);
+                    var at = keys.BinarySearch(now, order);
+                    var was = at < 0 ? null : keys[at];
+                    if (was == null)
+                    {
+                        keys.InsertRange(~at, new[] { now });
+                        added.Add(now);
+                    }
+                    else keys[at] = now;
+                    var sameNames = was != null && SameNames(was, now);
+                    if (was != null) sameHolders &= sameNames && was.Vault == now.Vault && was.LargeList == now.LargeList;
+                    if (sameNames && was!.First == now.First && was.Last == now.Last) continue;
+                    changed.UnionWith(was?.Names ?? Array.Empty<string>());
+                    changed.UnionWith(now.Names ?? Array.Empty<string>());
+                }
+                return From(keys.ToArray(), _names, version, sameHolders && _vaults != null ? VaultsWith(_vaults, added) : VaultsOf(keys, db), this, changed);
+            }
+
+            /// <summary>The index of these keys. With <paramref name="before"/>: only the listings of the names <paramref name="changed"/> differ from its.</summary>
+            private static KeyHolderIndex From(Kept[] keys, HashSet<string> names, (long Writes, long ReplacedHeight) version,
+                Dictionary<string, VaultHolders>? vaults, KeyHolderIndex? before = null, HashSet<string>? changed = null)
+            {
+                Interlocked.Increment(ref _made);
+                // With a contract to ask, a listing keeps the place of each of its keys, which a new key moves: work all out again.
+                if (before?._fromContract.Length > 0 || keys.Any(k => k.Names == null)) before = null;
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
-                // Sort each recorded key once, regardless of how many holders it lists. Keep
-                // references to their lists so the script rows can be released as they are read.
-                var recorded = new List<(Span Span, int Start, int End)>();
-                var holders = new List<List<Span>>();
-                var order = 0;
-                foreach (var key in keys)
+                // Sort each recorded key once, regardless of how many holders it lists.
+                var recorded = new List<(Span Span, string[] Names)>();
+                for (var order = 0; order < keys.Length; order++)
                 {
-                    if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0)
-                        due.TryAdd(NextKeyHex(key), key.SmartContractUID);
-                    var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
+                    var key = keys[order];
+                    if (key.DueHex != null) due.TryAdd(key.DueHex, key.Vault);
+                    var span = new Span(key.First, key.Last, order);
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
-                    if (key.Holders is not { Count: > 0 })
-                    {
-                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
-                        continue;
-                    }
-                    var start = holders.Count;
-                    foreach (var holder in HoldersToKeep(key.Holders))
-                    {
-                        if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
-                        holders.Add(spans);
-                    }
-                    recorded.Add((span, start, holders.Count));
+                    if (key.Names == null) fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.Vault }, span));
+                    else if (before == null || (changed!.Count > 0 && key.Names.Any(changed.Contains))) recorded.Add((span, key.Names));
                 }
 
                 recorded.Sort(static (a, b) => Span.ByFirst(a.Span, b.Span));
-                foreach (var (span, start, end) in recorded)
+                foreach (var (span, holders) in recorded)
                 {
-                    for (var i = start; i < end; i++)
+                    foreach (var holder in holders)
                     {
-                        var spans = holders[i];
+                        if (before != null && !changed!.Contains(holder)) continue;
+                        if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         // A repeated holder in this key already has this row at the end.
                         if (spans.Count == 0 || spans[^1].Order != span.Order) spans.Add(span);
                     }
                 }
+                var ranges = before?.Listing ?? new Dictionary<string, ListingRange[]>(listing.Count, StringComparer.Ordinal);
+                if (before != null && changed!.Count > 0)
+                {
+                    ranges = new Dictionary<string, ListingRange[]>(ranges, StringComparer.Ordinal); // readers may still hold the one before
+                    foreach (var name in changed) ranges.Remove(name);
+                }
+                foreach (var (name, spans) in listing) ranges[name] = Merge(spans, fromContract.Count != 0);
                 return new KeyHolderIndex
                 {
-                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value, fromContract.Count != 0), StringComparer.Ordinal),
+                    Listing = ranges,
+                    _keys = keys,
+                    _names = names,
                     _prefix = fromContract.Count == 0 ? null : listing,
                     _fromContract = fromContract.ToArray(),
                     _contractOrder = Enumerable.Range(0, fromContract.Count)
                         .OrderBy(i => fromContract[i].Span.First).ToArray(),
+                    _vaults = vaults,
                     _due = due,
                     _version = version,
                 };
@@ -949,8 +1449,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long StrandedSats(string? scUID, bool unbacked, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
-            var stranded = StrandedKeys(scUID, db);
-            return stranded.Count == 0 ? 0 : BtcAttestStore.StrandedAmount(scUID, stranded, unbacked, db);
+            return BtcAttestStore.StrandedAmount(scUID, unbacked, db);
         }
 
         /// <summary>
@@ -1051,7 +1550,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// matter and is never below it.
         /// </summary>
         internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners, long height, HealthCount? count = null) =>
-            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && FeatureOf(key, count)?.IsS3C == false;
+            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && ClassOf(key, count) == false;
 
         /// <summary>
         /// A public vault's key that signs with more than the pair's count of its holders (<see cref="FrostDkgAttestation.PairThreshold"/>),
@@ -1062,7 +1561,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static bool AbovePair(VaultDepositScriptRow key, int holders, int minSigners, long height, HealthCount? count = null) =>
             height >= Globals.KeyAbovePairHeight && FrostDkgAttestation.PairActive(height)
-            && minSigners > FrostDkgAttestation.PairThreshold(holders) && FeatureOf(key, count)?.IsS3C == false;
+            && minSigners > FrostDkgAttestation.PairThreshold(holders) && ClassOf(key, count) == false;
 
         /// <summary>
         /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
@@ -1129,7 +1628,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // with no way back. Each needs a ceremony two thirds of the eligible validators attested, naming this key, and is
             // recorded retired, so what is paid to it is swept to the current key.
             var asWhenDue = siblingOf != null && vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            if (siblingOf != null && !asWhenDue && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db)
+            if (siblingOf != null && !asWhenDue && BtcAttestStore.SiblingsOf(siblingOf.ScriptHex, rekey.ContractUID, db)
                     .Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
                 return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
@@ -1151,7 +1650,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (s3c && siblingOf != null)
             {
                 var set = FrostDkgAttestation.Canonical(proof.Participants);
-                if (BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex
+                if (BtcAttestStore.SiblingsOf(siblingOf.ScriptHex, rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex
                         && FrostDkgAttestation.Canonical(k.Holders).SequenceEqual(set, StringComparer.Ordinal)) >= MaxSiblingsPerKey)
                     return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches by this set for its key of generation {siblingOf.Generation}";
             }
@@ -1266,17 +1765,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // could be paid to it before: its ceremony ran after that (checked above), and a block mined later is attested later.
             if (siblingOf != null && meta != null)
             {
-                // Read by the write stamp's index: a header is stamped when it is attested and only ever written again
-                // later, so every header attested since the due block is among those stamped since it.
-                var due = siblingOf.RekeyDueSinceVfxHeight;
-                var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
-                    .Find(x => x.LastModifiedHeight >= due).Where(x => x.AttestedAtVfxHeight >= due).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
+                var firstSinceDue = AttestedHeaderTimes.FirstSince(siblingOf.RekeyDueSinceVfxHeight, db);
                 watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
                 // From Globals.ReplacedKeyCoinsHeight its ceremony may predate this branch's due block (the key fell due sooner
                 // there): it is watched from the first attested header within four hours before the ceremony's time (a
                 // block's time may lag the clock), and no earlier than the key it replaces was.
                 if (asWhenDue && long.TryParse(KeyUidTime(keyUid), out var ceremonyTime))
-                    watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, FirstHeaderFrom(ceremonyTime - 4 * 3600, watchFrom, siblingOf.WatchFromBitcoinHeight, db)));
+                    watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, AttestedHeaderTimes.FirstTimedFrom(ceremonyTime - 4 * 3600, watchFrom, siblingOf.WatchFromBitcoinHeight, db)));
             }
             newKey = new VaultDepositScriptRow
             {
@@ -1289,28 +1784,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
                 // The package the new key's holders attested (the proof must name it, checked above), kept from the height.
                 PublicKeyPackageHash = vfxHeight >= Globals.RekeyPackageHashRecordedHeight ? proof.PublicKeyPackageHash : null,
+                // The vault's class, as read above, kept from the height for the health count.
+                S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? s3c : null,
             };
             return null;
-        }
-
-        /// <summary>
-        /// The lowest attested height below <paramref name="below"/>, and not below <paramref name="floor"/>, whose header and
-        /// every one above it is timed at or after <paramref name="unixTime"/>: read down from <paramref name="below"/>,
-        /// stopping at the first header timed before. <paramref name="below"/> when there is none.
-        /// </summary>
-        private static long FirstHeaderFrom(long unixTime, long below, long floor, LiteDatabase? db)
-        {
-            var headers = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers);
-            var first = below;
-            for (var h = below - 1; h >= Math.Max(floor, 0); h--)
-            {
-                var row = headers.FindById(h);
-                if (row == null || !row.Active) break;
-                try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
-                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); break; }
-                first = h;
-            }
-            return first;
         }
 
         /// <summary>Keys made on other branches recorded for one replaced key, at most.</summary>
@@ -1325,14 +1802,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// UID names the key it was made for (<see cref="NextKeyHex"/> of that key, fixed when it fell due), so the key is
         /// recorded beside the current one. Null for a re-key of the current key, and below the height.
         /// </summary>
-        private static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
+        internal static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.SiblingKeyHeight) return null;
             var uid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
             if (uid.IndexOf(':') != 32) return null;
             var hex = uid[..32];
             if (current.RekeyDueSinceVfxHeight > 0 && current.RekeyDueSinceVfxHeight <= vfxHeight && NextKeyHex(current) == hex) return null;
-            return BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).FirstOrDefault(k =>
+            return BtcAttestStore.ReplacedKeysNamed(hex, rekey.ContractUID, db).FirstOrDefault(k =>
                 k.RetiredAtVfxHeight > 0 && k.SiblingOfScriptHex == null && k.RekeyDueSinceVfxHeight > 0 && k.RekeyDueSinceVfxHeight <= vfxHeight
                 && NextKeyHex(k) == hex);
         }
@@ -1407,9 +1884,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static string NextKeyHex(VaultDepositScriptRow key, long dueSince) => KeyHex(key.SmartContractUID, key.Generation + 1, dueSince);
 
+        /// <summary>Both names <see cref="NextKeyHex(VaultDepositScriptRow)"/> can give a key's successor, to look the key up by either (BtcAttestStore.ReplacedKeysNamed).</summary>
+        internal static (string ByGeneration, string ByBlock) SuccessorNames(VaultDepositScriptRow key) =>
+            (KeyHex(key.SmartContractUID, key.Generation + 1, key.RekeyDueSinceVfxHeight, byGeneration: true),
+             KeyHex(key.SmartContractUID, key.Generation + 1, key.RekeyDueSinceVfxHeight, byGeneration: false));
+
         private static string KeyHex(string vaultUid, int generation, long dueSince) =>
+            KeyHex(vaultUid, generation, dueSince, byGeneration: dueSince >= Globals.ReplacedKeyCoinsHeight);
+
+        private static string KeyHex(string vaultUid, int generation, long dueSince, bool byGeneration) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-                dueSince >= Globals.ReplacedKeyCoinsHeight
+                byGeneration
                     ? $"VFX-VAULT-REKEY|{vaultUid}|{generation}"
                     : $"VFX-VAULT-REKEY|{vaultUid}|{generation}|{dueSince}")))[..32].ToLowerInvariant();
 

@@ -361,7 +361,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure, evenIfSpent: triedInFull); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
-            var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p));
+            // So has one whose burn is consumed, its payment dropped by a rewind and its part reopened after a void (read only then).
+            var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p))
+                || parts.Any(p => p.ReopenedAtBitcoinHeight > 0) && BurnConsumedFromRule(anyPart.ExitBurnHash, vfxHeight);
             if (!committed && OpenParts(parts, vfxHeight, db).Any(p => p.State != VaultWithdrawalState.Waiting)) return false;
             // From Globals.CoinsInValueOrderHeight an exit is held back once the block's budget is spent, as a withdrawal is, and tried
             // again at the next block's start: read outside the budget, the exits waiting on a vault cost every node its coins
@@ -373,11 +375,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
+            // Fixed on all of its vaults' coins or on none, so it waits as a whole for the turn of any of them.
+            if (parts.Any(p => p.State == VaultWithdrawalState.Waiting && WaitsForCoinReads(p.SmartContractUID, vfxHeight, db)))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
 
             var built = new List<(VaultWithdrawalRow Row, BtcCanonicalTx? Tx, string? Reason)>();
             foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting))
             {
-                tried?.Add((part.Ref, _pinBudget?.Used ?? 0));
+                tried?.Add((part.Ref, CountedByEveryTry));
                 ChargePinWork(vfxHeight, PinTryCharge);
                 ChargeVaultRead(part.SmartContractUID, vfxHeight, db);
                 // A part reopened after its transactions were voided waits until the voiding spend is buried: its earlier
@@ -471,15 +479,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// transaction at the same block, and nobody decides anything. A part too small to bear the next fee keeps the
         /// transactions it has. Without this a part fixed at 10 sat/vB while Bitcoin asks for more would hold its
         /// coins and its locks for as long as that lasted, with the vBTC behind it already burned on Base.
+        /// From ExitFeeWorkHeight a pass that did not fit continues in the following blocks.
         /// </summary>
         private static void RaiseStuckExitFees(long vfxHeight, LiteDatabase? db)
         {
-            if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
-            // Only those the rule raises are read with their transactions.
-            foreach (var due in FixedWithdrawal.RaisedByRule(db)
-                         // A sweep is raised sooner: the key it empties is one whose holders are leaving (plan 8.8).
-                         .Where(r => r.Pays != null && vfxHeight >= r.Says.NewestAt + (r.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks))
-                         .OrderBy(r => r.Ref, StringComparer.Ordinal))
+            var inTurns = vfxHeight >= Globals.ExitFeeWorkHeight;
+            var meta = inTurns ? BtcAttestStore.GetMeta(db) : null;
+            if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0 && meta?.FeeRaises == null) return;
+            var dueRows = inTurns ? FeeRaiseTurn(vfxHeight, meta, db) : FixedWithdrawal.DueForRaise(vfxHeight, db)
+                .Where(r => r.Pays != null && DueAt(r) <= vfxHeight).OrderBy(r => r.Ref, StringComparer.Ordinal);
+            foreach (var due in dueRows)
             {
                 var raise = NextExitRaise(due, db);
                 if (raise == null) continue; // the fee would leave too little to pay, passes the cap, or a coin is not there (a rewind)
@@ -499,6 +508,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        private static long DueAt(FixedWithdrawal row) =>
+            row.Says.NewestAt + (row.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks);
+
+        private const int RaisesPerBlock = 256, RaiseInputsPerBlock = 2_048;
+
+        // Freeze the end of the pass. Each block reads the rows still fixed and due by that
+        // height, so a part paid or replaced since the last block no longer takes a place.
+        private static IEnumerable<FixedWithdrawal> FeeRaiseTurn(long height, AttestationMetaRow? meta, LiteDatabase? db)
+        {
+            var pass = meta?.FeeRaises ?? new FeeRaisePass { StartedAt = height };
+            var due = FixedWithdrawal.DueForRaise(pass.StartedAt, db, pass, RaisesPerBlock + 1)
+                .Where(r => RuleMayRaise(r) && DueAt(r) <= pass.StartedAt)
+                .Select(r => (Row: r, Due: DueAt(r), Tag: BtcAttestStore.OrderTagOf(r.Ref)))
+                .Where(x => x.Due > pass.DueAt || x.Due == pass.DueAt && string.CompareOrdinal(x.Tag, pass.AfterTag) > 0)
+                .OrderBy(x => x.Due).ThenBy(x => x.Tag, StringComparer.Ordinal);
+            int tried = 0, inputs = 0;
+            foreach (var (row, at, tag) in due)
+            {
+                // Even an unsuccessful replacement reads its inputs. Leave the first that
+                // did not fit for the next block, and advance past every attempt.
+                // BuildReplacement never reads more than MaxInputs, even for an old row.
+                var cost = Math.Min(row.NewestCoins.Count, BtcCanonicalWithdrawal.MaxInputs);
+                if (tried == RaisesPerBlock || inputs + cost > RaiseInputsPerBlock)
+                {
+                    if (meta == null) throw new System.IO.IOException("Missing vault state for the fee raises.");
+                    meta.FeeRaises = pass;
+                    BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
+                    yield break;
+                }
+                tried++;
+                inputs += cost;
+                (pass.DueAt, pass.AfterTag) = (at, tag);
+                yield return row;
+            }
+            if (meta?.FeeRaises == null) yield break;
+            meta.FeeRaises = null;
+            BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
+        }
+
         /// <summary>
         /// The replacement the rule would fix next on a pinned exit part (or sweep): twice its newest fee rate, on the same
         /// coins, the fee out of the amount paid. Null when there is none: the rate would pass the cap, the part has its
@@ -509,9 +557,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static (BtcCanonicalTx Tx, long Rate)? NextExitRaise(FixedWithdrawal part, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coins = null)
         {
-            if (part.Says.LivePayments >= MaxPins || part.Pays is not { } pays) return null;
-            if (NextRuleRate(pays, part.IsSweep) is not { } rate) return null;
-            if (!BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats)) return null;
+            if (NextRuleRateOf(part) is not { } rate) return null;
             var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, part.PayableSats, rate, part.NewestCoins, part.Ref, out _, db, coins);
             // Not below the part's share of the holder's least payout: the raises stop there (and the part may be taken).
             if (replacement != null && part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats) return null;
@@ -519,6 +565,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The rate after <paramref name="pays"/> in the rule's raises: twice it, or null past the cap.</summary>
+        private static long? NextRuleRateOf(FixedWithdrawal part) =>
+            part.Says.LivePayments >= MaxPins || part.Pays is not { } pays || NextRuleRate(pays, part.IsSweep) is not { } rate
+                || !BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats) ? null : rate;
+
+        /// <summary>Whether the rule may raise it once more, as far as it says itself: its coins are read only then.</summary>
+        internal static bool RuleMayRaise(FixedWithdrawal row) => (row.IsBridgeExit || row.IsSweep) && NextRuleRateOf(row) != null;
+
         private static long? NextRuleRate(long pays, bool isSweep)
         {
             long rate;
@@ -572,20 +625,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             // A part is refunded by rule to the exit's burner on Base (as RefundUnpaidExitParts requires one). With none recorded the cancel
-            // is spent, and the parts not paid are fixed and paid as any paying exit's.
-            if (string.IsNullOrEmpty(exit.BaseBurner))
+            // is spent, and the parts not paid are fixed and paid as any paying exit's. So it is on a part whose own payment may still confirm.
+            var unrefunded = parts.Where(p => string.IsNullOrEmpty(exit.BaseBurner) || AwaitsItsOwnPayment(p, parts, vfxHeight)).ToList();
+            foreach (var part in unrefunded.Where(p => p.CancelRequestedAtVfxHeight != null))
             {
-                foreach (var part in parts.Where(p => p.CancelRequestedAtVfxHeight != null))
-                {
-                    part.CancelRequestedAtVfxHeight = null;
-                    BtcAttestStore.SaveWithdrawal(part, db);
-                }
-                return paid;
+                part.CancelRequestedAtVfxHeight = null;
+                BtcAttestStore.SaveWithdrawal(part, db);
             }
+            if (string.IsNullOrEmpty(exit.BaseBurner)) return paid;
             var why = parts.Any(p => p.State == VaultWithdrawalState.Settled)
                 ? "its holder cancelled the exit, and a payment Bitcoin showed paid another part of it first"
                 : "its holder cancelled the exit after Bitcoin had paid for it once";
-            foreach (var part in parts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned && !RefundedByRule(p)))
+            foreach (var part in parts.Where(p => p.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned && !RefundedByRule(p)).Except(unrefunded))
             {
                 ReleasePinnedCoins(part, db);
                 CloseWhatRestedOnItsOtherTransactions(part, null, vfxHeight, db);
@@ -612,6 +663,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight >= Globals.ExitPartUnpaidRefundHeight && allParts.Any(RefundedByRule)) return;
             var parts = OpenParts(allParts.OrderBy(p => p.Ref, StringComparer.Ordinal), vfxHeight, db);
             if (parts.Count == 0 || parts.Any(p => p.State != VaultWithdrawalState.Waiting)) return;
+            // An exit whose burn is consumed was paid for once on Bitcoin: failed, its burn could be neither exited again nor refunded.
+            // Its open parts are fixed again when their vaults have coins, or refunded by rule (RefundUnpaidExitParts); without a
+            // burner it keeps waiting.
+            if (BurnConsumedFromRule(anyPart.ExitBurnHash, vfxHeight)) return;
             if (vfxHeight >= Globals.ExitPartTakeoverHeight && parts.Any(p => p.ReopenedAtBitcoinHeight > 0))
             {
                 if (parts.Any(p => VoidingSpendNotBuried(p, db))) return;
@@ -682,6 +737,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool RefundedByRule(VaultWithdrawalRow part) => part.ExitRefundedAtVfxHeight > 0;
 
         /// <summary>
+        /// From Globals.ConsumedBurnExitRefundHeight: whether the exit's burn is consumed, so that Bitcoin has paid for it once (a
+        /// settlement a rewind took back). Such an exit is paying for good: its open parts are refunded by rule, never failed.
+        /// </summary>
+        private static bool BurnConsumedFromRule(string? burn, long vfxHeight) =>
+            vfxHeight >= Globals.ConsumedBurnExitRefundHeight && VBTCBridgeConsumedBurn.IsConsumed(burn);
+
+        /// <summary>
         /// Whether Bitcoin has paid for an exit once, though no part is settled now: its burn consumed (a settlement a rewind took back),
         /// a part refunded by rule, or a part fixed on a transaction still live. Such an exit is never cancelled as a whole (ResolveExitCancel).
         /// </summary>
@@ -703,7 +765,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// another part claimed a payment already made, ClaimRememberedPayment, and its own vault could not pay it, or not at
         /// its share of the holder's minimum payout) is taken the same way once it is past the exit's window
         /// (<see cref="VBTCWithdrawalRequest.EXPIRY_BLOCKS"/>): an exit that is paying is never failed by rule, so without this
-        /// it waited for good with its locks drawn. It has no signed transaction, so there is no voiding spend to wait on.
+        /// it waited for good with its locks drawn. It has no signed transaction, so there is no voiding spend to wait on. From
+        /// Globals.SignedExitPaymentSettlesHeight it may have one from a chain that was left, where the payment that made its exit paying was
+        /// signed: it then waits longer (<see cref="NeverFixedPartWaits"/>).
         /// </summary>
         private static void RefundUnpaidExitParts(long vfxHeight, LiteDatabase? db)
         {
@@ -725,7 +789,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (read?.StillHolds(stranded) != true || ReadExitForEachPartForTests) read = new UnpaidExit(stranded, vfxHeight, db);
                 var exit = read.Exit;
                 if (exit == null || exit.IsComplete || !IsPartOf(stranded, exit) || string.IsNullOrEmpty(exit.BaseBurner)) continue;
-                if (!read.Parts.Any(p => p.Ref != stranded.Ref && (p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p)))) continue;
+                if (!read.Parts.Any(p => p.Ref != stranded.Ref && (p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p)))
+                    && !BurnConsumedFromRule(stranded.ExitBurnHash ?? exit.BaseBurnTxHash, vfxHeight)) continue;
+                if (AwaitsItsOwnPayment(stranded, read.Parts, vfxHeight)) continue;
                 read.TryOnceMore(stranded); // its vault's free coins, once more
                 var part = read.Parts.FirstOrDefault(p => p.Ref == stranded.Ref);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
@@ -734,10 +800,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 var why = part.ReopenedAtBitcoinHeight > 0
                     ? $"its vault could not pay it {BtcAttestRules.ExitPartRefundBlocks} Bitcoin blocks after the spend that voided its transaction was buried; refunded to {exit.BaseBurner}"
-                    : $"its vault could not pay it within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks while the rest of its exit was paid ({part.WaitingReason}); refunded to {exit.BaseBurner}";
+                    : $"its vault could not pay it within {NeverFixedPartWaits(read.Parts, vfxHeight)} blocks while the rest of its exit was paid ({part.WaitingReason}); refunded to {exit.BaseBurner}";
                 RefundPartByRule(part, exit, why, vfxHeight, db, read);
             }
         }
+
+        /// <summary>What the budget has counted, less what it counts once a block whoever asks (<see cref="CoinWaits"/>): another try of the same counts the difference again.</summary>
+        private static long CountedByEveryTry => _pinBudget is { } budget ? budget.Used - budget.UsedOnceABlock : 0;
 
         /// <summary>Tests only: the exit is read and tried again for each of its parts, as before it was read once for all of them.</summary>
         internal static bool ReadExitForEachPartForTests;
@@ -815,7 +884,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var before = BtcAttestStore.WritesVersion;
                 var tried = new List<(string Ref, long UsedBefore)>();
                 TryPinExitCounted(part, _height, _db, tried);
-                var used = _pinBudget?.Used ?? 0;
+                var used = CountedByEveryTry;
                 _lastTry = null;
                 if (BtcAttestStore.WritesVersion == before)
                     _lastTry = (heldBack, tried.Select((t, i) => (t.Ref, Counted: (i + 1 < tried.Count ? tried[i + 1].UsedBefore : used) - t.UsedBefore))
@@ -881,6 +950,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool NeverPinnedPastItsWindow(VaultWithdrawalRow part, long vfxHeight) =>
             part.ReopenedAtBitcoinHeight == 0 && part.Pins.Count == 0 && part.RequestVfxHeight < vfxHeight - VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+
+        /// <summary>
+        /// For the node's own views only (never consensus): when the wait of an exit's waiting part ends if nothing fixes or pays it. While nothing of the exit is paid it
+        /// is failed as a whole (<see cref="ExpireExit"/>); a part of one that is paying is refunded to the burner (<see cref="RefundUnpaidExitParts"/>), at the
+        /// first look past its wait, and from Globals.SignedExitPaymentSettlesHeight that is longer for one that <c>AwaitsItsOwn</c> payment
+        /// (<see cref="NeverFixedPartWaits"/>). A block of Bitcoin's where a transaction of it was voided, and neither where nobody can be refunded.
+        /// </summary>
+        internal static (bool Paying, long? AtVfxHeight, long? AtBitcoinHeight, bool AwaitsItsOwn) EndOfWait(VaultWithdrawalRow part, IReadOnlyCollection<VaultWithdrawalRow>? exitParts = null)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            var parts = exitParts ?? BtcAttestStore.ExitParts(part.RequestHash, part.RequestVfxHeight);
+            if (!parts.Any(p => p.Ref != part.Ref && (p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p))) && !BurnConsumedFromRule(part.ExitBurnHash, next))
+                return parts.Select(p => p.ReopenedAtBitcoinHeight).DefaultIfEmpty().Max() is > 0 and var voided
+                    ? (false, null, voided + BtcAttestRules.ExitReopenBurialBlocks, false) : (false, ExpiresAtVfxHeight(part), null, false);
+
+            long FirstLook(long wait) => (Math.Max(part.RequestVfxHeight + wait + 1, next) + BtcAttestRules.TakeRetryBlocks - 1) / BtcAttestRules.TakeRetryBlocks * BtcAttestRules.TakeRetryBlocks;
+            var at = FirstLook(VBTCWithdrawalRequest.EXPIRY_BLOCKS);
+            if (string.IsNullOrEmpty(VBTCBridgeBtcExitState.GetByBurnHash(part.ExitBurnHash ?? "")?.BaseBurner)
+                || at < (part.ReopenedAtBitcoinHeight > 0 ? Globals.ExitPartRefundHeight : Globals.ExitPartUnpaidRefundHeight)) return (true, null, null, false);
+            if (part.ReopenedAtBitcoinHeight > 0) return (true, null, part.ReopenedAtBitcoinHeight + BtcAttestRules.ExitReopenBurialBlocks + BtcAttestRules.ExitPartRefundBlocks, false);
+            var wait = NeverFixedPartWaits(parts, at);
+            return wait > VBTCWithdrawalRequest.EXPIRY_BLOCKS ? (true, FirstLook(wait), null, true) : (true, at, null, false);
+        }
 
         /// <summary>A part reopened after its transactions were voided, whose voiding spend is not yet buried.</summary>
         private static bool VoidingSpendNotBuried(VaultWithdrawalRow part, LiteDatabase? db) =>
@@ -1014,7 +1106,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From ExitPartTakeoverHeight a part that had a transaction is reopened even when nothing else of its exit is
             // paying: its exit fails (ExpireExit) only once the voiding spend is buried, so that its signed transaction
             // cannot confirm after the exit was made again elsewhere. A rewind before then brings that transaction back.
-            var othersPaying = others.Any(p => p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p));
+            var othersPaying = others.Any(p => p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p))
+                || BurnConsumedFromRule(row.ExitBurnHash, vfxHeight); // paid for once: reopened, so it is paid or refunded by rule, never left void unpaid
             if (row.State == VaultWithdrawalState.Void && !exit.IsComplete && !neverPayable
                 && (othersPaying || (vfxHeight >= Globals.ExitPartTakeoverHeight && row.Pins.Count > 0)))
             {
@@ -1070,7 +1163,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             GiveBackVoided(givenBack, vfxHeight, why, exit, new[] { row }, drawn);
             _closingWork += PinCoinWriteCharge * givenBack.Count;
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
-            var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
+            var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p)) || BurnConsumedFromRule(row.ExitBurnHash, vfxHeight);
             // From Globals.BridgeBurnOutcomeHeight a part that pays its own vault is refunded, and its exit kept paying, also with
             // no fee booked while another part still holds a signed transaction waiting on its voiding spend's burial: failed
             // here, the burn was exitable again in full while that part's transaction could still be paid after a deep reorg.

@@ -1,3 +1,4 @@
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 
 namespace VerifiedXCore.Services
@@ -8,7 +9,7 @@ namespace VerifiedXCore.Services
     /// the owner cares about; the rules have no activation height, so without this list a node syncing from genesis stops
     /// at the first one (block 3,202,099).
     ///
-    /// Each entry is honoured only in block validation, only in the block at its own height, and only for the content its
+    /// Each entry is honoured only in block validation, only on its original chain at its own height, and only for the content its
     /// hash commits to - so it cannot be replayed, re-proposed or re-shaped, and every rule stays in force for everything
     /// else. Honoured entries skip VerifyTX and the per-block debit guard, exactly as they did when they were mined; their
     /// state apply is unchanged. Source: the read-only rule scan of the mainnet chain to block 6,891,066 (35 rule hits on
@@ -19,10 +20,25 @@ namespace VerifiedXCore.Services
     /// Testnet (owner decision, 25 Sep 2026): the bridge exit and its completion of 12 May 2026. The pre-audit bridge rule
     /// b61d49f5 (13 Sep) requires a committee-caster sender from testnet height 1; for these old heights the committee falls
     /// back to today's seed casters, and the sender (a caster that voted on the exit at the time) is not one, so a fresh
-    /// testnet sync stopped at 64,607. They are the only bridge exits on testnet.
+    /// testnet sync stopped at 64,607. Both entries predate the October 2026 testnet restart.
     /// </summary>
     public static class HistoricalTransactionExceptions
     {
+        // Mainnet explorer block 0 and block 0 in the published testnet_20261019_082016 block store.
+        // That store holds both exits. The later testnet has the same chain reference but a different genesis.
+        private const string MainnetGenesis = "417ccd2bc8062876261b42609c55527c6fab6f873063086ca5b8403b2ad52f81";
+        private const string TestnetGenesis = "8fff47ecff1b42466c21a067748d856ca44dd62219ef0b50c9340d78af61b8fa";
+
+        // Only a matching entry needs this read. Ask the current store even after a restore. A missing
+        // block is a fault of this node and cannot settle how the transaction should be applied.
+        private static bool OnOriginalChain()
+        {
+            if (Globals.IsCustomTestNet) return false;
+            var genesis = BlockchainData.GetBlockHashByHeight(0)
+                ?? throw new NodeStateFaultException("Block 0 is missing. Cannot identify the chain of a historical transaction.");
+            return genesis == (Globals.IsTestNet ? TestnetGenesis : MainnetGenesis);
+        }
+
         private static readonly IReadOnlyDictionary<string, long> Mainnet = new Dictionary<string, long>(StringComparer.Ordinal)
         {
             ["d4e01cc7754622be5018315ef34976cf9d6fba4245125995dc34127392efba7e"] = 3_202_099, // FTKN_TX: NEW-04 token transfer binding
@@ -111,6 +127,7 @@ namespace VerifiedXCore.Services
             if (!MainnetReserveReversals.TryGetValue(tx.Hash, out var r)) return false;
             if (r.Height != blockHeight.Value || tx.TransactionType != TransactionType.RESERVE || !string.Equals(tx.FromAddress, r.From, StringComparison.Ordinal))
                 return false;
+            if (!OnOriginalChain()) return false;
             try
             {
                 var data = VerifiedXCore.Utilities.TextReads.ObjectParse(tx.Data);
@@ -125,6 +142,7 @@ namespace VerifiedXCore.Services
             if (tx == null || blockHeight == null || string.IsNullOrEmpty(tx.Hash)) return false;
             var list = Globals.IsTestNet ? Testnet : Mainnet;
             if (!list.TryGetValue(tx.Hash, out var height) || height != blockHeight.Value) return false;
+            if (!OnOriginalChain()) return false;
             try { return tx.GetHash() == tx.Hash; } catch { return false; }
         }
     }

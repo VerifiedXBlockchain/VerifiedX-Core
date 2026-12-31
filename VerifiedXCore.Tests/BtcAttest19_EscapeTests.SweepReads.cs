@@ -57,12 +57,19 @@ namespace VerifiedXCore.Tests
                 while (BtcAttestStore.WithdrawalsWithCoinsToNote(1).Count > 0);
                 counts.Reset();
                 Assert.Equal(fees, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
-                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 73, 100);                                  // the free ones worth moving
+                Assert.Equal(0, counts.Documents(BtcAttestStore.Coins));                                         // the block already read the free ones worth moving
 
+                var request = Request(vault.Uid, 0.0002M, feeRate: 10);
                 counts.Reset();
-                await Verify(Request(vault.Uid, 0.0002M, feeRate: 10), Tip + 1);                                   // by the vault's owner
+                await Verify(request, Tip + 1);
+                Assert.Equal(0, FixedRowsRead(counts));                                                         // still held from the fee calculation
+                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 0, 1);
+
+                KeptFixedRows.Forget();
+                counts.Reset();
+                await Verify(request, Tip + 1);
                 Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 80, 1_000);
-                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 73, 300);                                  // of eight thousand
+                Assert.InRange(counts.Documents(BtcAttestStore.Coins), 0, 1);                                         // forgetting fixed rows leaves free coins alone
             }
             finally
             {
