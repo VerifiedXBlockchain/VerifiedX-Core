@@ -56,7 +56,7 @@ namespace VerifiedXCore.Services
                 var inactiveCutoff = currentTime - (INACTIVE_THRESHOLD_SECONDS * 1000);
                 
                 var inactiveKeys = Globals.MessageLocks
-                    .Where(kvp => kvp.Value.LastRequestTime < inactiveCutoff)
+                    .Where(kvp => kvp.Value.LastRequestTime < inactiveCutoff && Volatile.Read(ref kvp.Value.BufferCost) == 0) // nothing of its sender's runs or waits here
                     .Select(kvp => kvp.Key)
                     .ToList();
 

@@ -113,6 +113,37 @@ namespace VerifiedXCore.Tests
             Assert.Empty(Globals.MessageLocks);
         }
 
+        /// <summary>Nor while something it sent still waits here, as a push of a node this one has dialled.</summary>
+        [Fact]
+        public async Task WhatASourceHas_IsNotForgotten_WhileAPushOfItsWaits()
+        {
+            await Start();
+            const string node = "172.31.3.2";
+            var pushed = Array.Empty<Task>();
+            await WhileABlockIsUnderWay(async () =>
+            {
+                pushed = Enumerable.Range(0, Places + 5).Select(_ => Task.Run(() => Bring("pushed to a validator", node, Payment(Funded(), 1M)))).ToArray();
+                await Until(() => Globals.MessageLocks.TryGetValue(node, out var its) && its.BufferCost > 0, 5);
+                var held = Globals.MessageLocks[node];
+                MessageLocksCleanupService.RunCleanup();
+                Assert.Same(held, Assert.Single(Globals.MessageLocks).Value);
+                return 0;
+            });
+            await Task.WhenAll(pushed).WaitAsync(TimeSpan.FromSeconds(20));
+            await Until(() => Globals.MessageLocks[node].BufferCost == 0, 5);
+            MessageLocksCleanupService.RunCleanup();
+            Assert.Empty(Globals.MessageLocks);
+        }
+
+        /// <summary>A beacon caller's first request leaves nothing counted once it has ended.</summary>
+        [Fact]
+        public async Task AtTheBeacon_AFirstRequest_LeavesNothingCounted()
+        {
+            Assert.True(await P2PBeaconServer.SignalRQueue(Caller("172.31.3.3"), 1_024, () => Task.FromResult(true)));
+            var held = Assert.Single(Globals.MessageLocks).Value;
+            Assert.Equal((0, 0), ((int)held.BufferCost, held.ConnectionCount));
+        }
+
         /// <summary>Only a transaction's wait ends with its connection: a block or a question that waits is still dealt with.</summary>
         [Theory]
         [InlineData(SignalRMessageType.Block, 1)]

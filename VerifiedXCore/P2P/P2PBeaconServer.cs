@@ -611,7 +611,7 @@ namespace VerifiedXCore.P2P
             }
             else
             {
-                var newLock = new MessageLock { BufferCost = sizeCost, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
+                var newLock = new MessageLock { BufferCost = 0, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
                 if (Globals.MessageLocks.TryAdd(source, newLock))
                     return await SignalRQueue(newLock, sizeCost, func);
                 else

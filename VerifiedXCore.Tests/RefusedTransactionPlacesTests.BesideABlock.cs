@@ -93,23 +93,53 @@ namespace VerifiedXCore.Tests
             else await Send(way, Caller(address), tx);
         }
 
-        /// <summary>One address with many calls does not take the places of others, nor do many addresses those of a known validator.</summary>
-        [Theory]
-        [InlineData(1, 25)]
-        [InlineData(200, 1)]
-        public async Task BesideABlock_TheTurnsGoRound_SoThatAnothersTransactionIsTakenMeanwhile(int senders, int callsOfEach)
+        /// <summary>A transaction is judged again when another of its sender's got in meanwhile. Beside a block that takes a turn too.</summary>
+        [Fact]
+        public async Task BesideABlock_ATransactionThatIsJudgedAgain_WaitsLikeANewOne()
         {
             await Start();
-            var refused = Payment(Funded(), 1_000M);
-            var good = Enumerable.Range(0, 3).Select(i => Payment(Funded(), 1M)).ToArray();
-            const string validator = "172.28.0.1";
-            if (senders > 1) Globals.NetworkValidators["a validator"] = new NetworkValidator { Address = "a validator", IPAddress = validator };
+            var sender = Funded();
+            var good = Enumerable.Range(1, 25).Select(i => Payment(sender, i * 0.01M)).ToArray();
+            await Task.Delay(AtOnceBesideABlock * NextAfterMs); // an earlier test may have used up what begins at once
+            using var together = new Barrier(AtOnceBesideABlock);
+            var judged = 0;
+            TransactionData.BeforeReceivedComparedForTests = () => // each time one is judged
+            {
+                if (Interlocked.Increment(ref judged) <= AtOnceBesideABlock) together.SignalAndWait(5_000); // the first ones are all under way before one gets in
+            };
             var calls = Array.Empty<Task<string>>();
             try
             {
                 await WhileABlockIsUnderWay(async () =>
                 {
-                    calls = Enumerable.Range(0, senders * callsOfEach).Select(i => Task.Run(() => Send("node", Caller(AddressOf(i / callsOfEach)), refused))).ToArray();
+                    var watch = Stopwatch.StartNew();
+                    calls = good.Select(tx => Task.Run(() => Send("node", Caller(AddressOf(1)), tx))).ToArray();
+                    await Task.Delay(1_500);
+                    Assert.InRange(Volatile.Read(ref judged), AtOnceBesideABlock, MostBesideABlock(watch.ElapsedMilliseconds));
+                    return 0;
+                });
+            }
+            finally { TransactionData.BeforeReceivedComparedForTests = null; }
+            Assert.All(await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(30)), said => Assert.Equal("ATMP", said));
+        }
+
+        /// <summary>One site with many calls from its IPv6 networks does not take the turns of others, nor do many addresses those of a known validator.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task BesideABlock_TheTurnsGoRound_SoThatAnothersTransactionIsTakenMeanwhile(bool oneSite)
+        {
+            await Start();
+            var refused = Payment(Funded(), 1_000M);
+            var good = Enumerable.Range(0, 3).Select(i => Payment(Funded(), 1M)).ToArray();
+            const string validator = "172.28.0.1";
+            if (!oneSite) Globals.NetworkValidators["a validator"] = new NetworkValidator { Address = "a validator", IPAddress = validator };
+            var calls = Array.Empty<Task<string>>();
+            try
+            {
+                await WhileABlockIsUnderWay(async () =>
+                {
+                    calls = Enumerable.Range(0, 200).Select(i => Task.Run(() => Send("node", Caller(oneSite ? $"2001:db8:5:{i / 20:x}::1" : AddressOf(i)), refused))).ToArray();
                     await Until(() => calls.Count(c => c.IsCompleted) >= AtOnceBesideABlock, 10); // all that begin at once
                     foreach (var tx in good) Assert.Equal("ATMP", await Send("node", Caller(validator), tx).WaitAsync(TimeSpan.FromSeconds(2)));
                     return 0;
@@ -198,6 +228,8 @@ namespace VerifiedXCore.Tests
             var refused = Payment(Funded(), 1_000M);
             using var judged = new Judgements(refused.FromAddress);
             void Slowly(string of) { if (of == refused.FromAddress) Thread.Sleep(400); }
+            ThreadPool.GetMinThreads(out var threads, out var ports);
+            ThreadPool.SetMinThreads(250, ports); // so that nothing but the turns holds them back
             var calls = Array.Empty<Task<string>>();
             var first = await WhileABlockIsUnderWay(async () =>
             {
@@ -206,17 +238,20 @@ namespace VerifiedXCore.Tests
                 return judged.Begun;
             });
             SignatureService.BeforeVerifyOfForTests += Slowly;
+            var watch = Stopwatch.StartNew();
             try
             {
                 await Task.Delay(200);
                 await WhileABlockIsUnderWay(async () =>
                 {
+                    var between = (int)watch.ElapsedMilliseconds; // each takes 400 ms or more
                     await Task.Delay(1_000);
-                    Assert.InRange(judged.Begun - first, 1, 25 + MostBesideABlock(1_000 + 200));
+                    var begun = judged.Begun - first;
+                    Assert.InRange(begun, 1, 25 * (1 + between / 400) + MostBesideABlock((int)watch.ElapsedMilliseconds));
                     return 0;
                 });
             }
-            finally { SignatureService.BeforeVerifyOfForTests -= Slowly; }
+            finally { SignatureService.BeforeVerifyOfForTests -= Slowly; ThreadPool.SetMinThreads(threads, ports); }
             await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(30));
         }
 
