@@ -40,6 +40,10 @@ namespace VerifiedXCore.Tests
             {
                 (nameof(Globals.RecoverySameAccountHeight), nameof(Globals.CsReportV3RulesHeight)),
                 (nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight)),
+                (nameof(Globals.CoinWaitsCountedHeight), nameof(Globals.DepthAtCreditHeight)),
+                // Counting waits and doing the withdrawal work in turns must start together.
+                (nameof(Globals.CoinWaitsCountedHeight), nameof(Globals.WithdrawalWorkInTurnsHeight)),
+                (nameof(Globals.WithdrawalWorkInTurnsHeight), nameof(Globals.CoinWaitsCountedHeight)),
                 (nameof(Globals.KeyClassRecordedHeight), nameof(Globals.BitcoinAttestationRecordHeight)),
                 (nameof(Globals.KeyClassRecordedHeight), nameof(Globals.DepthAtCreditHeight))
             };
@@ -196,6 +200,28 @@ namespace VerifiedXCore.Tests
             heights[first]++;
             Assert.Empty(LateRules("", heights));
             Assert.Equal((first, second), Assert.Single(LateRules(genesis, heights)));
+        }
+
+        [Fact]
+        public void CoinWaitsStartWithWithdrawalTurnsAndNoLaterThanDepthAtCredit()
+        {
+            const string waits = nameof(Globals.CoinWaitsCountedHeight);
+            const string turns = nameof(Globals.WithdrawalWorkInTurnsHeight);
+            const string depth = nameof(Globals.DepthAtCreditHeight);
+            var genesis = new string('a', 64);
+            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 0L);
+            heights[depth] = 1;
+            Assert.Empty(LateRules(genesis, heights));
+            heights[waits] = 1;
+            Assert.Equal((waits, turns), Assert.Single(LateRules(genesis, heights)));
+            heights[turns] = 1;
+            Assert.Empty(LateRules(genesis, heights));
+            heights[waits] = 0;
+            Assert.Equal((turns, waits), Assert.Single(LateRules(genesis, heights)));
+            heights[waits] = 1;
+            heights[depth] = 0;
+            Assert.Equal((waits, depth), Assert.Single(LateRules(genesis, heights)));
+            Assert.Empty(LateRules("", heights));
         }
 
         [Fact]
