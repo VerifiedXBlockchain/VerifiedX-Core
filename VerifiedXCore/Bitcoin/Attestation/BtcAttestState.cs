@@ -1037,6 +1037,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var prior = scripts.FindById(row.ScriptHex);
                     changedStranding = (prior?.StrandedSinceVfxHeight > 0) != (row.StrandedSinceVfxHeight > 0);
                     scripts.Upsert(row);
+                    SaveRekeyTarget(store, prior, row);
                     // A new holder count alone changes neither KeyCoinRow.SetKey nor the stranded amount.
                     if (prior != null && prior.SmartContractUID == row.SmartContractUID && prior.ScriptHex == row.ScriptHex
                         && prior.Generation == row.Generation && (prior.SiblingOfScriptHex == null) == (row.SiblingOfScriptHex == null)

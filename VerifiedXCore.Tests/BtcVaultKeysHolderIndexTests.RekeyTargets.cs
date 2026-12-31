@@ -16,9 +16,6 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcVaultKeysHolderIndexTests
     {
-        /// <summary>The names worked out from the rows as they are now.</summary>
-        private static void KeepTargets(LiteDatabase db) => BtcAttestStore.RebuildKeyCoins(db);
-
         private static VaultDepositScriptRow? TargetByEveryKey(string vault, string hex, VaultDepositScriptRow current, long height, LiteDatabase db)
         {
             if (height < Globals.SiblingKeyHeight) return null;
@@ -105,18 +102,15 @@ namespace VerifiedXCore.Tests
                     (found, ofSeveral, siblings) = (found + f, ofSeveral + s, siblings + b);
                 }
 
-                KeepTargets(db);
                 Check(); // nothing stored
                 for (var round = 0; round < 40; round++)
                 {
                     for (var n = random.Next(1, 4); n > 0; n--) Write();
-                    KeepTargets(db);
                     Check();
                     if (round % 9 == 4)
                     {
                         Assert.True(db.BeginTrans());
                         for (var n = 0; n < 4; n++) Write();
-                        KeepTargets(db);
                         Check();
                         Assert.True(db.Rollback());
                         Check();
@@ -126,7 +120,6 @@ namespace VerifiedXCore.Tests
                         BtcAttestStore.WipeAll(db);
                         Assert.Empty(db.GetCollection(BtcAttestStore.RekeyTargets).FindAll());
                         for (var n = 0; n < 20; n++) Write();
-                        KeepTargets(db);
                         Check();
                     }
                     if (round % 15 != 10) continue;
@@ -166,7 +159,6 @@ namespace VerifiedXCore.Tests
                 var current = Key("aa04", "vA", 50, 0, "h2");
                 current.Generation = 2;
                 Save(current);
-                KeepTargets(BtcAttestStore.Db);
                 string?[] Named() => new[] { Replaced("", 0, 30), Replaced("", 1, 45), Replaced("", 0, 31), Replaced("", 1, 44) }
                     .Select(k => BtcVaultKeys.SiblingTarget(RekeyNaming("vA", BtcVaultKeys.NextKeyHex(k)), current, 100, null)?.ScriptHex).ToArray();
                 var (saved, others) = (new[] { "aa01", "aa02", null, "aa02" }, new[] { null, null, "aa01", null }); // from height 40 whatever the block
@@ -179,7 +171,6 @@ namespace VerifiedXCore.Tests
                 Save(Replaced("aa01", 0, 31));
                 Save(Replaced("aa02", 1, 0));
                 Save(Replaced("aa03", 1, 0));
-                KeepTargets(BtcAttestStore.Db);
                 Assert.Equal(others, Named());
                 Assert.Empty(BtcAttestStore.SiblingsOf("aa01", "vA", null));
                 BtcAttestStore.WipeAll();
