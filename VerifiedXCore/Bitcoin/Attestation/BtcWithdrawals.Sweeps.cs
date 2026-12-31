@@ -379,9 +379,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         toMove.Remove(script);
                         continue;
                     }
-                    // Merge the free and payment values before cutting groups.
-                    var values = agree && KeyOfScript(script) is { } row && row.ScriptHex == script && Moves(row)
-                        && (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0 ? BtcAttestStore.FreeValues(scUID, key, db) : null;
+                    // Merge the free and payment values before cutting groups. Which key this is, and that it moves, its totals say already
+                    // (KeyCoinRow.SetKey): looked up in the store, a vault of many such keys took one query for each, for every figure.
+                    var values = agree ? BtcAttestStore.FreeValues(scUID, key, db) : null;
                     if (ofSweeps is { Count: > 0 }) values = values?.Changed(ofSweeps.ConvertAll(sats => -sats));
                     if (values != null)
                     {
