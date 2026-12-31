@@ -336,6 +336,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal("half", alarm["Level"]!.Value<string>());
         }
 
+        /// <summary>The first bonds of a new chain are dated before block 0: they are stake like any other. A date of 0 is not funded.</summary>
+        [Theory]
+        [InlineData(false, 3, 3, "half")]
+        [InlineData(true, 9, 1, "tenth")]
+        public void TheAlarmCountsABondDatedBeforeBlockZero(bool seated, int n, int waiting, string level)
+        {
+            var seats = Enumerable.Range(0, 9).Select(i => $"xSeat{i}").ToArray();
+            if (seated)
+            {
+                foreach (var s in seats) { Bond(s, -13_899); Seat(new ValidatorSeatRow { Address = s, State = SeatState.Seat, AgedAtHeight = -13_899, EnteredAtHeight = 1_000 }); }
+                P(seats);
+            }
+            else foreach (var a in new[] { "xA", "xB" }) Bond(a, -13_899);
+            Bond("xNext", -13_899);
+            Bond("xUnfunded", 0);
+            var alarm = Route(0)["Alarm"]!;
+            Assert.Equal(seated, alarm["PInForce"]!.Value<bool>());
+            Assert.Equal(n, alarm["N"]!.Value<int>());
+            Assert.Equal(waiting, alarm["Waiting"]!.Value<int>());
+            Assert.Equal(level, alarm["Level"]!.Value<string>());
+            Assert.Contains("xNext", alarm["WaitingAddresses"]!.Select(t => t.Value<string>()));
+        }
+
         /// <summary>
         /// A bond that has exited but is still held (its wait, or a current key listing it) is leaving: the alarm counts it
         /// neither as stake waiting to join nor, before P, in the eligible set.
