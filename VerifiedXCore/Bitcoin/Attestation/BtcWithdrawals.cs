@@ -135,7 +135,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             VaultWithdrawalState.Waiting => null,
                             VaultWithdrawalState.Pinned => "This withdrawal's Bitcoin transaction is fixed and may already be signed, so it cannot be cancelled. It completes when Bitcoin confirms it.",
-                            VaultWithdrawalState.Held => $"Bitcoin transaction {row.HeldForTxid}, signed before the chain was rewound, spent this withdrawal's coins, and a payment signed for it then may have confirmed or still confirm, so it cannot be cancelled. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm one.",
+                            VaultWithdrawalState.Held => $"Bitcoin transaction {row.HeldForTxid} took the coins this withdrawal was to be paid from, and a payment signed for it may have confirmed or still confirm, so it cannot be cancelled. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm one.",
                             _ => $"This withdrawal is already closed ({row.State}).",
                         };
                     }

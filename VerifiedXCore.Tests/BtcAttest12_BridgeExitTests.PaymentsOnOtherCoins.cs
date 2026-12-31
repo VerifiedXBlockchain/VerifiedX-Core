@@ -195,7 +195,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The first's own payment is dropped and lost for good: the coin it needs is spent by a later withdrawal. Those that waited for its change, one of them for the change
-        /// of the other's payment, are closed then and refunded once each; until then they stay as they are. So it is when the reorganisation leaves the other's payment where it was.
+        /// of the other's payment, are held then, and refunded once each after that wait; until then they stay as they are. So it is when the reorganisation leaves the other's payment where it was.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -210,6 +210,12 @@ namespace VerifiedXCore.Tests
             using var rule = new OtherCoinsFrom(1);
             var t = await BothPaid(holders, exit);
             await LostLater(t, theOthersStays);
+            Assert.Equal((VaultWithdrawalState.Held, VaultWithdrawalState.Held), StatesOf(t));
+            Assert.Equal(0M, await Spendable(t.Vault, _asker));
+            Assert.Empty(BtcAttestStore.OrphanedCoinsHeld());                              // and is not looked at again
+            await AdvanceTo(WithdrawalRow(t.After[0], t.Vault).HeldUntilVfxHeight!.Value);
+            Assert.Equal((VaultWithdrawalState.Held, VaultWithdrawalState.Held), StatesOf(t));
+            await Apply(Tip + 1);
             Assert.Equal((VaultWithdrawalState.Void, VaultWithdrawalState.Void), StatesOf(t));
             Assert.Equal(0.002M, await Spendable(t.Vault, _asker));
             var (first, second) = (WithdrawalRow(t.After[0], t.Vault), WithdrawalRow(t.After[1], t.Vault));
@@ -253,17 +259,9 @@ namespace VerifiedXCore.Tests
             using var holders = new KeyHolders(this);
             using var rule = new OtherCoinsFrom(1);
             var t = await BothPaid(holders, exit: false);
-            // Another exit, out of the change of the second payment the asker got.
-            await SignAndConfirm(WithdrawalRow(t.After[1], t.Vault).Pins.Single());
-            var change = BtcAttestStore.OutpointKey(WithdrawalRow(t.After[1], t.Vault).SettledTxid!, 1);
-            var lockId = await Lock(t.Vault, 0.001M);
-            var burn = NewBurn();
-            AttestHoldersBurn(burn, 100_000);
-            await Mine(HoldersExit(burn, (lockId, t.Vault, 0.001M)));
-            Assert.Equal(new[] { change }, Part(burn, t.Vault).Pins.Single().Inputs);
-
+            var (burn, lockId, _) = await AnExitOutOfTheirChange(t);
             await LostLater(t, theOthersStays: false);
-            Assert.Equal((VaultWithdrawalState.Void, VaultWithdrawalState.Void), StatesOf(t));
+            Assert.Equal((VaultWithdrawalState.Held, VaultWithdrawalState.Held), StatesOf(t));
             Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, t.Vault).State);
             Assert.True(Part(burn, t.Vault).Pins.Single().Dead);
             await Deposit(t.Script, 1_000_000);
@@ -272,6 +270,95 @@ namespace VerifiedXCore.Tests
             Assert.Equal((VaultWithdrawalState.Settled, 100_000L), (Part(burn, t.Vault).State, Part(burn, t.Vault).AmountSats));
             Assert.True(Record(burn).IsComplete);
             Assert.True(VBTCLockDrawn(lockId));
+        }
+
+        /// <summary>Another exit, out of the change of the second payment the asker got, which confirms.</summary>
+        private async Task<(string Burn, string LockId, BtcTx Second)> AnExitOutOfTheirChange(TwoPaid t)
+        {
+            var second = await SignAndConfirm(WithdrawalRow(t.After[1], t.Vault).Pins.Single());
+            var lockId = await Lock(t.Vault, 0.001M);
+            var burn = NewBurn();
+            AttestHoldersBurn(burn, 100_000);
+            await Mine(HoldersExit(burn, (lockId, t.Vault, 0.001M)));
+            Assert.Equal(new[] { BtcAttestStore.OutpointKey(second.GetHash().ToString(), 1) }, Part(burn, t.Vault).Pins.Single().Inputs);
+            return (burn, lockId, second);
+        }
+
+        /// <summary>
+        /// Bitcoin drops what took the coin as well. Those that waited for the change, withdrawals and an exit's part, are fixed on their own transactions again: none is refunded
+        /// or fixed on other coins however long that takes, and each is paid once, by its own.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ALossThatBitcoinDropsAsWell_LeavesThoseThatWaitedToBePaidByTheirOwn(bool theOthersStays)
+        {
+            var prior = SettingsNow();
+            try
+            {
+                using var rules = new RulesOfTheDevnet();
+                using var node = new Carrying(this);
+                using var holders = new KeyHolders(this);
+                using var rule = new OtherCoinsFrom(1);
+                var t = await BothPaid(holders, exit: false);
+                var (burn, lockId, second) = await AnExitOutOfTheirChange(t);
+                VaultWithdrawalRow[] Rows() => new[] { WithdrawalRow(t.After[0], t.Vault), WithdrawalRow(t.After[1], t.Vault), Part(burn, t.Vault) };
+                var own = Rows().Select(r => r.Pins.Single()).ToList();
+                void AreFixedOnTheirOwn() => Assert.All(Rows().Zip(own), p => Assert.Equal((VaultWithdrawalState.Pinned, p.Second.Txid, false), (p.First.State, p.First.Pins.Single().Txid, p.First.Pins.Single().Dead)));
+                BeginRecording();
+                await LostLater(t, theOthersStays);
+                Assert.Equal(new[] { VaultWithdrawalState.Held, VaultWithdrawalState.Held, VaultWithdrawalState.Waiting }, Rows().Select(r => r.State));
+
+                await Reorganise(theOthersStays ? t.Between : t.Before);
+                AreFixedOnTheirOwn();
+                Assert.All(Rows(), r => Assert.Equal(new[] { r.Ref }, BtcWithdrawals.RefsOn(BtcAttestStore.Coin(r.Pins.Single().Inputs.Single())!)));
+                await LeaveTheSameState(async () => $"{await Spendable(t.Vault, _asker)} {await Spendable(t.Vault, Minter)}");
+                _btc.MineEmpty(BtcAttestRules.ExitReopenBurialBlocks + 1);
+                await Deposit(t.Script, 1_000_000);
+                await AdvanceTo(Tip + BtcAttestRules.HeldForBookingBlocks + 1);
+                AreFixedOnTheirOwn();
+
+                foreach (var payment in new[] { t.Others, t.Firsts, t.Afters[0], second }.Skip(theOthersStays ? 1 : 0)) await Report(_btc.Mine(payment));
+                await SignAndConfirm(own[2]);
+                Assert.All(Rows().Zip(own), p => Assert.Equal((VaultWithdrawalState.Settled, p.Second.Txid), (p.First.State, p.First.SettledTxid)));
+                Assert.Equal((0M, true, true), (await Spendable(t.Vault, _asker), Record(burn).IsComplete, VBTCLockDrawn(lockId)));
+                NothingPaidForNothing(t.Vault);
+            }
+            finally
+            {
+                RecordedBlocks = null;
+                Use(prior);
+            }
+        }
+
+        /// <summary>
+        /// Bitcoin drops the coin of an exit's part together with the spend that took it. The part's transaction can confirm again, with the coin's own: the part is not fixed on other coins.
+        /// </summary>
+        [Fact]
+        public async Task APartWhoseCoinIsDroppedWithItsSpend_IsPaidOnceByItsOwn()
+        {
+            using var rules = new RulesOfTheDevnet();
+            using var rule = new OtherCoinsFrom(1);
+            var (vault, lockId, burn) = await AHoldersBurn();
+            var script = NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex);
+            var before = _btc.Tip;
+            await Mine(Request(vault, 0.001M));                                           // holds the coin that is there
+            var made = await Deposit(script, 900_000);
+            await Mine(HoldersExit(burn, (lockId, vault, 0.004M)));
+            var own = Part(burn, vault).Pins.Single();
+            Assert.Equal(new[] { BtcAttestStore.OutpointKey(made.GetHash().ToString(), 0) }, own.Inputs);
+            await Report(_btc.Mine(Pay(new[] { new NBitcoin.OutPoint(made, 0) }, (Elsewhere(), 890_000))));
+            Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault).State);
+
+            await Reorganise(before);
+            _btc.MineEmpty(BtcAttestRules.ExitReopenBurialBlocks + 1);
+            await Deposit(script, 1_000_000);
+            for (var block = 0; block < 35; block++) await Apply(Tip + 1);
+            Assert.Equal((VaultWithdrawalState.Pinned, own.Txid, false), (Part(burn, vault).State, Part(burn, vault).Pins.Single().Txid, Part(burn, vault).Pins.Single().Dead));
+            await Report(_btc.Mine(made));
+            await SignAndConfirm(own);
+            Assert.Equal((VaultWithdrawalState.Settled, true, 400_000L), (Part(burn, vault).State, Record(burn).IsComplete, BtcAttestStore.Total(vault).SettledExitSats));
+            NothingPaidForNothing(vault);
         }
 
         private static bool VBTCLockDrawn(string lockId) => VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(lockId)!.IsUnlocked;
@@ -464,28 +551,59 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>A withdrawal of one vault paid to the address of another makes a coin there. One that waits for it is refunded when a raised transaction of the first vault confirms instead.</summary>
-        [Fact]
-        public async Task OneThatWaitsForACoinAnotherVaultPaid_IsRefunded_WhenThatVaultsOtherTransactionConfirms()
+        /// <summary>
+        /// A withdrawal of one vault paid to the address of another makes a coin there. A withdrawal that waits for it is held when a raised transaction of the first vault confirms
+        /// instead, and refunded after that wait. When Bitcoin drops that one too, the withdrawal, or an exit's part, is fixed on its own transaction again and paid by it.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task OneThatWaitsForACoinAnotherVaultPaid_FollowsThatVaultsTransactions(bool exit, bool droppedAsWell)
         {
             using var rules = new RulesOfTheDevnet();
             using var rule = new OtherCoinsFrom(1);
-            await Start();
-            var (from, to) = (await CreateVault(Tip + 1), await CreateVault(Tip + 1));
-            await Deposit(from.Script, 150_000);
+            var (from, _, _) = await AHoldersBurn();
+            var to = await CreateVault(Tip + 1);
             var first = await Mine(SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
-                new { Function = "VBTCWithdrawalRequest()", ContractUID = from.Uid, BTCAddress = to.Address, Amount = 0.001M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }));
-            await Mine(AtRate(BtcWithdrawals.FeeBumpFunction, first, from.Uid, 25, Minter));
-            var (lower, higher) = (WithdrawalRow(first, from.Uid).Pins[0], WithdrawalRow(first, from.Uid).Pins[1]);
+                new { Function = "VBTCWithdrawalRequest()", ContractUID = from, BTCAddress = to.Address, Amount = 0.002M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }));
+            await Mine(AtRate(BtcWithdrawals.FeeBumpFunction, first, from, 25, Minter));
+            var (lower, higher) = (WithdrawalRow(first, from).Pins[0], WithdrawalRow(first, from).Pins[1]);
             var before = _btc.Tip;
             await SignAndConfirm(lower);
-            await Mine(Transfer(to.Uid, 0.0003M));
-            var waits = await Mine(Request(to.Uid, 0.0003M, _holder));
-            Assert.Equal(new[] { BtcAttestStore.OutpointKey(lower.Txid, 0) }, WithdrawalRow(waits, to.Uid).Pins.Single().Inputs);
+            var burn = NewBurn();
+            VfxTx waits;
+            if (exit)
+            {
+                var lockId = await Lock(to.Uid, 0.001M);
+                AttestHoldersBurn(burn, 100_000);
+                waits = await Mine(HoldersExit(burn, (lockId, to.Uid, 0.001M)));
+            }
+            else
+            {
+                await Mine(Transfer(to.Uid, 0.001M));
+                waits = await Mine(Request(to.Uid, 0.001M, _holder));
+            }
+            VaultWithdrawalRow Row() => exit ? Part(burn, to.Uid) : WithdrawalRow(waits, to.Uid);
+            var own = Row().Pins.Single();
+            Assert.Equal(new[] { BtcAttestStore.OutpointKey(lower.Txid, 0) }, own.Inputs);
             await Reorganise(before);
-            Assert.Equal((VaultWithdrawalState.Pinned, 0M), (WithdrawalRow(waits, to.Uid).State, await Spendable(to.Uid, _holder)));
+            Assert.Equal(VaultWithdrawalState.Pinned, Row().State);
             await SignAndConfirm(higher);
-            Assert.Equal((VaultWithdrawalState.Void, 0.0003M), (WithdrawalRow(waits, to.Uid).State, await Spendable(to.Uid, _holder)));
+            Assert.Equal(exit ? VaultWithdrawalState.Waiting : VaultWithdrawalState.Held, Row().State);
+            Assert.Equal(0M, await Spendable(to.Uid, _holder));
+            if (!droppedAsWell)
+            {
+                await AdvanceTo(Tip + BtcAttestRules.HeldForBookingBlocks + 1);
+                Assert.Equal((VaultWithdrawalState.Void, 0.001M), (Row().State, await Spendable(to.Uid, _holder)));
+                return;
+            }
+            await Reorganise(before);
+            Assert.Equal((VaultWithdrawalState.Pinned, own.Txid, false), (Row().State, Row().Pins.Single().Txid, Row().Pins.Single().Dead));
+            await SignAndConfirm(lower);
+            await SignAndConfirm(own);
+            Assert.Equal((VaultWithdrawalState.Settled, own.Txid, 0M), (Row().State, Row().SettledTxid, await Spendable(to.Uid, _holder)));
+            NothingPaidForNothing(to.Uid);
         }
 
         /// <summary>

@@ -428,7 +428,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// From Globals.SignedPaymentSettlesHeight: its coins were spent by a payment the chain never fixed, so signed on a chain that was
         /// left: for this withdrawal, or for another one, and then its own, signed there too, may still confirm. Not refunded yet:
         /// its own payment settles it, by what it pays or by a payment booking, and without one it is closed (Void) and
-        /// refunded once <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins.
+        /// refunded once <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins. From
+        /// Globals.PaymentsOnOtherCoinsHeight also one that waited for a coin of a transaction Bitcoin dropped, once another
+        /// transaction has spent a coin that one needs: should Bitcoin drop that too, its own can confirm again.
         /// </summary>
         Held = 7,
     }
