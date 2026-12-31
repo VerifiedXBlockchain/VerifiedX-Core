@@ -317,6 +317,49 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockValidatorService.ValidateBlock(NextBlock(null, null, Payment(0)), false), BlockDiagnostics.MostRecentRollbackTag());
         }
 
+        /// <summary>
+        /// The root over the transactions as they are written and the block hash over each field with its length may start in either order. The
+        /// older hash joins the time and the number of transactions: a copy with a digit moved from one to the other has the block's
+        /// hash, and is not whole from the root's height, neither with the block's transactions nor with as many as it states. A copy whose
+        /// payment is written differently is refused from that height whichever hash the block has, and the producer's block is taken each time.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 3)]
+        [InlineData(3, 1)]
+        public async Task TheRootAndTheBlockHash_StartInEitherOrder(int root, int hash)
+        {
+            await Start();
+            var first = Tip + 1;
+            (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height) = (first + root, first + hash);
+            for (var i = 0; i < 5; i++)
+            {
+                var good = NextBlock(null, null, Payment(i));
+                Assert.True(good.HasItsRoot());
+                var digits = 10L;
+                while (good.Timestamp % digits * 10 < digits) digits *= 10; // a number is written without a zero before it
+                foreach (var stated in new[] { false, true })
+                {
+                    var moved = Relayed(good);
+                    (moved.Timestamp, moved.NumOfTx) = (good.Timestamp / digits, (int)(good.Timestamp % digits * 10) + good.NumOfTx);
+                    while (stated && moved.Transactions.Count < moved.NumOfTx) moved.Transactions.Add(moved.Transactions[^1]);
+                    Assert.Equal(i < hash, moved.GetBlockHash() == good.Hash);
+                    Assert.Equal(i < root && !stated, moved.HasItsRoot());
+                    Assert.False(await BlockValidatorService.ValidateBlock(Relayed(moved), false));
+                }
+                if (i >= root)
+                {
+                    var copy = Relayed(good);
+                    copy.Transactions[^1].Signature = good.ValidatorSignature;
+                    Assert.Equal(good.Hash, copy.GetBlockHash());
+                    var since = DateTime.UtcNow;
+                    Assert.False(await BlockValidatorService.ValidateBlock(copy, false));
+                    Assert.Equal(HashStep, Assert.Single(StepsSince(since)));
+                }
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(good), false), BlockDiagnostics.MostRecentRollbackTag());
+                Assert.Equal(first + i, Tip);
+            }
+        }
+
         private static readonly string[] HalfPairs = { "\uD83D", "\uDE00", "a\uD83Db", "\uDE00\uD83D", "\uD83D\uD83D\uDE00", "\uD83D\uDE00\uDE00", "x\uDBFF", "\uDC00x" };
 
         /// <summary>
