@@ -70,7 +70,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// rows hold, not what was read (<see cref="AwaitedRead"/>).</para>
         ///
         /// <para>A step of a block's apply keeps them with the block's budget (<see cref="ApplyingPins"/>), where no reader on another thread
-        /// reaches, not one the step started either, until the block's apply ends. Elsewhere such a reader may share the operation's: whoever
+        /// reaches, not one the step started either, until the block's apply ends. It begins with those the block's check has read
+        /// (<see cref="OfTheCheck"/>), under the same rule: what was written in between has them read again. Elsewhere such a reader may share the operation's: whoever
         /// comes while another thread is at them reads for itself (<see cref="Enter"/>). Admissions share one another's, vault by vault, whatever
         /// is written of others (<see cref="AdmissionRows"/>): a booking that is only sent to a node costs it no reading of its own.</para>
         ///
@@ -91,7 +92,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private long _seen = -1, _commits, _places, _height, _asked;
             private LiteDatabase? _store;
             private int _kept;
-            private readonly Dictionary<string, OfVault> _vaults = new(StringComparer.Ordinal); // by VaultKeyOf
+            private Dictionary<string, OfVault> _vaults = new(StringComparer.Ordinal); // by VaultKeyOf
             private readonly AdmissionRows? _of;
 
             public PayoutRows() { }
@@ -255,7 +256,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (place is AdmissionRows admissions) admissions.Keep(vault, vfxHeight, read);
                 if (place is not OfVault kept || Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return;
-                try { kept.Awaited[vault] = read; }
+                try { if (rows._vaults.TryGetValue(kept.Key, out var now) && ReferenceEquals(now, kept)) kept.Awaited[vault] = read; }
                 finally { rows.Leave(); }
             }
 
@@ -310,6 +311,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 kept.Asked = ++_asked;
                 return kept;
             }
+
+            /// <summary>
+            /// For a block's apply: the rows this flow's operation has read until now, which is the block's check where one was just made, or none.
+            /// They are taken from there: work the check left running finds nothing in its place, and what it still reads stays out of the apply.
+            /// </summary>
+            internal static PayoutRows OfTheCheck()
+            {
+                var rows = new PayoutRows();
+                if (HandOverOffForTests || VaultFigureReads.PayoutRows is not { } check || !check.Enter()) return rows;
+                try
+                {
+                    (rows._vaults, rows._neverFixed, rows._waiting) = (check._vaults, check._neverFixed, check._waiting);
+                    (rows._seen, rows._commits, rows._places, rows._height, rows._store) = (check._seen, check._commits, check._places, check._height, check._store);
+                    (rows._asked, rows._kept) = (check._asked, check._kept);
+                    (check._vaults, check._neverFixed) = (new(StringComparer.Ordinal), new());
+                    check.Forget();
+                    return rows;
+                }
+                finally { check.Leave(); }
+            }
+
+            /// <summary>Tests only: an apply reads the rows for itself.</summary>
+            internal static bool HandOverOffForTests;
 
             private void Forget()
             {
@@ -465,7 +489,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // with all its coins took seconds to read. And which of what spent them the chain never fixed.
             private WaitingCoins? _waiting;
             private WaitingCoins WaitingOf(LiteDatabase? db) => _waiting ??= new WaitingCoins(db);
-            private readonly Dictionary<(string Vault, string Txid), bool> _neverFixed = new();
+            private Dictionary<(string Vault, string Txid), bool> _neverFixed = new();
 
             /// <summary>
             /// An open row as it is kept: without its transactions, but for the coins of each live one that wait, when each has such a coin. Any
