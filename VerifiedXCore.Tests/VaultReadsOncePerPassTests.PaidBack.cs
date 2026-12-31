@@ -216,6 +216,125 @@ namespace VerifiedXCore.Tests
             Assert.True(shares.Count > 2, string.Join(", ", shares)); // the shares differ with it
         }
 
+        private const long PaidBackCoins = 1_000_000_000;
+
+        private static long PaidBackOf(IReadOnlyList<BtcTxOutput> outputs) => PaidBackCoins - BtcWithdrawals.LeftTheVault("vault-a", PaidBackCoins, outputs, null);
+
+        /// <summary>Ten outputs to addresses that are nobody's keys, and these after them.</summary>
+        private static BtcTxOutput[] TenAnd(params (string Script, long Sats)[] last) =>
+            Enumerable.Range(0, 10).Select(i => (BookingAddress(0x600000 + i), 600L)).Concat(last).Select(o => new BtcTxOutput { ScriptHex = o.Item1, Sats = o.Item2 }).ToArray();
+
+        /// <summary>Outputs that do something once, when they are gone through for the first time after key rows were read.</summary>
+        private sealed class OutputsWithAWrite : IReadOnlyList<BtcTxOutput>
+        {
+            private readonly BtcTxOutput[] _outputs;
+            private readonly (long, long) _before = KeyReads;
+            private Action? _write;
+            public OutputsWithAWrite(BtcTxOutput[] outputs, Action write) => (_outputs, _write) = (outputs, write);
+            public bool Written => _write == null;
+            public int Count => _outputs.Length;
+            public BtcTxOutput this[int index] => _outputs[index];
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+            public IEnumerator<BtcTxOutput> GetEnumerator()
+            {
+                if (_write is { } write && KeyReads != _before)
+                {
+                    _write = null;
+                    write();
+                }
+                return ((IEnumerable<BtcTxOutput>)_outputs).GetEnumerator();
+            }
+        }
+
+        [Theory]
+        [InlineData("saved")]
+        [InlineData("another vault's")]
+        [InlineData("deleted")]
+        public async Task PaidBack_AKeyWrittenWhileItIsWorkedOut_IsInTheNextAnswer(string write)
+        {
+            await Start();
+            string own = BookingAddress(1), written = BookingAddress(2);
+            BtcAttestStore.SaveScript(KeyBefore("vault-a", own, 1));
+            if (write != "saved") BtcAttestStore.SaveScript(KeyBefore("vault-a", written, 2));
+            var outputs = TenAnd((own, 5_000), (written, 900));
+            var during = new OutputsWithAWrite(outputs, () =>
+            {
+                if (write == "deleted") BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Delete(written);
+                else BtcAttestStore.SaveScript(KeyBefore(write == "saved" ? "vault-a" : "vault-b", written, 3));
+            });
+            Assert.Contains(PaidBackOf(during), new[] { 5_000L, 5_900L }); // as before the write or after it
+            Assert.True(during.Written);
+            Assert.Equal(write == "saved" ? 5_900 : 5_000, PaidBackOf(outputs));
+        }
+
+        /// <summary>A key's row is written, then others are saved, and nobody asks in between: the first write is not to be taken for one of theirs.</summary>
+        [Theory]
+        [InlineData("deleted", 1)]
+        [InlineData("saved in a transaction", 1)]
+        [InlineData("saved", 10_001)] // more than are noted
+        public async Task PaidBack_AKeyWrittenBeforeOthersAreSaved_IsInTheNextAnswer(string write, int others)
+        {
+            await Start();
+            string own = BookingAddress(1), written = BookingAddress(2);
+            BtcAttestStore.SaveScript(KeyBefore("vault-a", own, 1));
+            if (write == "deleted") BtcAttestStore.SaveScript(KeyBefore("vault-a", written, 2));
+            var outputs = TenAnd((own, 5_000), (written, 900));
+            Assert.Equal(write == "deleted" ? 5_900 : 5_000, PaidBackOf(outputs));
+            if (write == "deleted") BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Delete(written);
+            else if (write == "saved") BtcAttestStore.SaveScript(KeyBefore("vault-a", written, 2));
+            else
+            {
+                Assert.True(BtcAttestStore.Db.BeginTrans());
+                BtcAttestStore.SaveScript(KeyBefore("vault-a", written, 2));
+                Assert.True(BtcAttestStore.Db.Commit());
+            }
+            for (var i = 0; i < others; i++) BtcAttestStore.SaveScript(KeyBefore("another", BookingAddress(0x500000 + i), i));
+            Assert.Equal(write == "deleted" ? 5_000 : 5_900, PaidBackOf(outputs));
+        }
+
+        [Fact]
+        public async Task PaidBack_WhatAnOpenTransactionReads_IsKeptForNobody()
+        {
+            await Start();
+            string own = BookingAddress(1), written = BookingAddress(2);
+            BtcAttestStore.SaveScript(KeyBefore("vault-a", own, 1));
+            var outputs = TenAnd((own, 5_000), (written, 900));
+            static void OnAnother(Action work)
+            {
+                var thread = new Thread(() => work()) { IsBackground = true };
+                thread.Start();
+                Assert.True(thread.Join(30_000));
+            }
+            long elsewhere = 0;
+            Assert.True(BtcAttestStore.Db.BeginTrans());
+            try
+            {
+                Assert.Equal(5_000, PaidBackOf(outputs)); // from here on it has the keys as they are now
+                OnAnother(() => BtcAttestStore.SaveScript(KeyBefore("vault-a", written, 2)));
+                Assert.Equal(5_000, PaidBackOf(outputs));
+                OnAnother(() => elsewhere = PaidBackOf(outputs));
+            }
+            finally { BtcAttestStore.Db.Rollback(); }
+            Assert.Equal(5_900, elsewhere);
+            Assert.Equal(5_900, PaidBackOf(outputs));
+        }
+
+        /// <summary>Payments alike but for one amount, one script, or where a script ends and the next output begins.</summary>
+        [Fact]
+        public async Task PaidBack_PaymentsThatAreNearlyTheSame_EachHaveTheirOwn()
+        {
+            await Start();
+            string own = BookingAddress(1), other = BookingAddress(2);
+            BtcAttestStore.SaveScript(KeyBefore("vault-a", own, 1));
+            const string text = "0000";
+            var asSats = BitConverter.ToInt64(System.Text.Encoding.Unicode.GetBytes(text)); // an amount whose bytes are this text's
+            Assert.Equal(5_000, PaidBackOf(TenAnd((own, 5_000), (other, 700))));
+            Assert.Equal(5_001, PaidBackOf(TenAnd((own, 5_001), (other, 700))));
+            Assert.Equal(700, PaidBackOf(TenAnd((other, 5_000), (own, 700))));
+            Assert.Equal(5_000, PaidBackOf(TenAnd((own, 5_000), (other, asSats))));
+            Assert.Equal(0, PaidBackOf(TenAnd((own + text + other, 5_000))));
+        }
+
         /// <summary>
         /// Against the sum over all the vault's keys, over keys saved, saved anew, given to another vault, deleted and wiped, payments written, claimed, dropped and
         /// changed, in transactions that are committed or taken back, while other threads ask. What they are told was so at some moment while they asked.
