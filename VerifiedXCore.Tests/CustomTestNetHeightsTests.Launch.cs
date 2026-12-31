@@ -167,8 +167,9 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Why a new chain of this release has no committee from its start, or null. The committee is read from the chain, which begins with
         /// the anchor record: the release pins its hash and ships the record, so that every producer can carry it (Services.MembershipChain).
-        /// The record is judged in the first block, as its producer puts it there. Beyond that its committee has a size later ones may have
-        /// too, and starts with the chain: a later record takes effect only above it (Services.CasterMembershipStore.ValidateSuccessor).
+        /// It has to be the record the seeds sign together at block 0 (Services.BootstrapCoordinationService): they sign no other
+        /// first one there. What the casters sign later extends the record they hold, so on a chain that begins with another one no block can
+        /// carry it, and the chain stops at the end of the first term.
         /// </summary>
         private static string? NoFirstCommittee(string genesis)
         {
@@ -178,17 +179,15 @@ namespace VerifiedXCore.Tests
             var first = new Models.Block { Height = Globals.MembershipChainHeight };
             first.MembershipRun = new() { first.Height >= Globals.MembershipRunFormHeight ? Services.MembershipRecordForm.Unsigned(anchor) : anchor };
             if (Services.MembershipChain.RunRefusal(first) is { } refusal) return $"the first block cannot carry the membership anchor: {refusal}";
-            var members = anchor.Casters.Select(c => c.Address).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).Count();
-            if (members < Services.CasterMembershipStore.MinCommitteeSize || anchor.Casters.Count > Services.CasterDiscoveryService.MaxCasters)
-                return $"the membership anchor names {members} casters in {anchor.Casters.Count} entries";
-            return anchor.EffectiveFromHeight > 1 ? $"the membership anchor takes effect at block {anchor.EffectiveFromHeight}, not with the chain" : null;
+            var seeds = Services.CasterMembershipStore.BuildGenesisRecord(Services.CasterMembershipStore.GenesisBoundaryMargin);
+            return anchor.RecordHash == seeds.RecordHash ? null : NotTheSeeds;
         }
 
         [Fact]
         public void ANewChainPinsItsMembershipAnchorAndShipsIt()
         {
             LaunchHeights();
-            var (anchor, other) = (Anchor(1, "a", "b", "c"), Anchor(1, "a", "b", "d"));
+            var (anchor, other) = (Services.CasterMembershipStore.BuildGenesisRecord(32), Services.CasterMembershipStore.BuildGenesisRecord(33));
             Assert.Equal("no membership anchor is pinned", CommitteeOf("", null));
             Assert.Equal("no membership anchor is pinned", CommitteeOf("", anchor));
             Assert.Equal("the pinned membership anchor is not shipped with the release", CommitteeOf(anchor.RecordHash, null));
@@ -196,25 +195,27 @@ namespace VerifiedXCore.Tests
             Assert.Null(CommitteeOf(anchor.RecordHash, anchor));
         }
 
-        /// <summary>A shipped record that hashes to the pin is not enough: the first block has to be able to carry it, and its committee to act and to be followed.</summary>
+        /// <summary>A shipped record that hashes to the pin is not enough: it has to be the seeds' own (no casters named: theirs), from the height they give it.</summary>
         [Theory]
-        [InlineData(1, "", "the first block cannot carry the membership anchor: the anchor has no casters")]
-        [InlineData(1, "a,b|c", "the first block cannot carry the membership anchor: the anchor's")]
-        [InlineData(1, "a", "the membership anchor names 1 casters in 1 entries")]
-        [InlineData(1, "a,a", "the membership anchor names 1 casters in 2 entries")]
-        [InlineData(1, "a,b,c,d,e,f", "the membership anchor names 6 casters in 6 entries")]
-        [InlineData(2, "a,b,c", "the membership anchor takes effect at block 2, not with the chain")]
-        [InlineData(7_841_361, "a,b,c", "the membership anchor takes effect at block 7841361, not with the chain")] // as a record left from another chain
-        [InlineData(1, "a,b", null)]
-        [InlineData(1, "a,b,c,d,e", null)]
-        public void ANewChainStartsWithACommitteeThatCanAct(long effective, string casters, string? why)
+        [InlineData(32, null, null)]
+        [InlineData(1, null, NotTheSeeds)]
+        [InlineData(31, null, NotTheSeeds)]
+        [InlineData(33, null, NotTheSeeds)]
+        [InlineData(7_841_361, null, NotTheSeeds)] // as a record left from another chain
+        [InlineData(32, "a,b,c", NotTheSeeds)]
+        [InlineData(32, "", "the first block cannot carry the membership anchor: the anchor has no casters")]
+        [InlineData(32, "a,b|c", "the first block cannot carry the membership anchor: the anchor's")]
+        public void ANewChainStartsFromTheRecordItsSeedsMake(long effective, string? casters, string? why)
         {
             LaunchHeights();
-            var anchor = Anchor(effective, casters.Split(',', StringSplitOptions.RemoveEmptyEntries));
+            var anchor = casters == null ? Services.CasterMembershipStore.BuildGenesisRecord(effective)
+                : Anchor(effective, casters.Split(',', StringSplitOptions.RemoveEmptyEntries));
             var refused = CommitteeOf(anchor.RecordHash, anchor);
             if (why == null) Assert.Null(refused);
             else Assert.StartsWith(why, refused);
         }
+
+        private const string NotTheSeeds = "the membership anchor is not the record the seeds of this release make at block 0";
 
         private static string? CommitteeOf(string pinned, Models.CasterMembershipRecord? shipped)
         {

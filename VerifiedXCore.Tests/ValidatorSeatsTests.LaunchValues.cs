@@ -165,13 +165,13 @@ namespace VerifiedXCore.Tests
         /// record. With the record shipped the first block carries it, and with one that no block may carry there is no first block.
         /// </summary>
         [Theory]
-        [InlineData(false, 5)]
-        [InlineData(true, 5)]
-        [InlineData(true, 0)]
-        public void LaunchValues_TheChainStartsFromTheAnchorItsReleaseShips(bool shipped, int casters)
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        public void LaunchValues_TheChainStartsFromTheAnchorItsReleaseShips(bool shipped, bool casters)
         {
             using var anchored = new AnchoredFromTheStart();
-            var anchor = CustomTestNetHeightsTests.Anchor(1, _old.Take(casters).Select(v => v.Address).ToArray());
+            var anchor = casters ? CasterMembershipStore.BuildGenesisRecord(CasterMembershipStore.GenesisBoundaryMargin) : CustomTestNetHeightsTests.Anchor(32);
             anchored.Pin(anchor, shipped);
 
             static Block Made(long height)
@@ -181,43 +181,96 @@ namespace VerifiedXCore.Tests
                 return block;
             }
             var (first, last) = (Made(1), Made(1 + MembershipChain.StartWindowBlocks));
-            var carried = shipped && casters > 0;
+            var carried = shipped && casters;
             Assert.Equal(carried ? anchor.RecordHash : null, first.MembershipRun?.Single().RecordHash);
             Assert.Equal(!shipped || carried, MembershipChain.RunRefusal(first) == null);
             Assert.Equal(!shipped || carried, MembershipChain.RunRefusal(last) == null);
             Assert.Equal(carried, MembershipChain.RunRefusal(Made(last.Height + 1)) == null);
         }
 
-        /// <summary>No later record takes effect at or below the anchor, so one left from another chain leaves its committee as it is.</summary>
+        /// <summary>
+        /// The casters hold the record the seeds made at block 0, and what they sign next extends it. A block can carry that only where the chain
+        /// began with the same record: from another one, though it names the same casters, their records and the chain's stay apart.
+        /// </summary>
         [Theory]
-        [InlineData(1, "signatures 0/3 from previous set")]
-        [InlineData(7_841_361, "effective height not advancing")]
-        public void LaunchValues_ACommitteeIsFollowedOnlyAboveItsOwnStart(long effective, string why)
+        [InlineData(32, true)]
+        [InlineData(1, false)]
+        [InlineData(7_841_361, false)]
+        public async Task LaunchValues_ABlockCarriesTheNextCommitteeOnlyOnTheSeedsOwnRecord(long effective, bool carried)
         {
             using var anchored = new AnchoredFromTheStart();
-            var anchor = CustomTestNetHeightsTests.Anchor(effective, _old.Take(4).Select(v => v.Address).ToArray());
-            var next = CustomTestNetHeightsTests.Anchor(100, _old.Take(5).Select(v => v.Address).ToArray());
-            (next.RecordSeq, next.PrevRecordHash, next.ChangeType, next.ChangedAddress) = (1, anchor.RecordHash, "Promotion", _old[4].Address);
-            next.RecordHash = CasterMembershipStore.ComputeRecordHash(next);
-            Assert.False(CasterMembershipStore.ValidateSuccessor(anchor, next, out var reason, bySeq: seq => seq == 0 ? anchor : null, atHeight: 99));
-            Assert.Equal(why, reason);
+            ResetForFirstSeats();
+            await Apply(0);
+            var seeds = _old.Take(CasterMembershipStore.GenesisMinSeedSignatures).ToList();
+            foreach (var seed in seeds) Globals.BootstrapCasterAddresses.Add(seed.Address); // keys of the test's own that may sign as seeds
+            try
+            {
+                CasterMembershipRecord Signed(CasterMembershipRecord record)
+                {
+                    record.RecordHash = CasterMembershipStore.ComputeRecordHash(record);
+                    var text = CasterMembershipStore.CanonicalPayload(record);
+                    record.Signatures = seeds.Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(text, s.Key, s.Pub) }).ToList();
+                    return record;
+                }
+                var made = Signed(CasterMembershipStore.BuildGenesisRecord(CasterMembershipStore.GenesisBoundaryMargin));
+                Assert.True(CasterMembershipStore.TryAppend(made, out var notTaken), notTaken);
+
+                var anchor = CasterMembershipStore.BuildGenesisRecord(effective);
+                anchored.Pin(anchor, shipped: true);
+                var first = new Block { Height = 1, Hash = $"b1-{Guid.NewGuid():N}", Transactions = new List<Transaction>() };
+                MembershipChain.AttachPending(first);
+                Assert.Null(MembershipChain.RunRefusal(first));
+                Assert.Equal(anchor.RecordHash, first.MembershipRun!.Single().RecordHash);
+                MembershipChain.WriteRow(first);
+                BlockchainData.GetBlocks().Insert(first);
+                Globals.LastBlock = first;
+
+                CasterMembershipStore.FollowChain(MembershipChain.ChainAt(2)!, 2);
+                var held = CasterMembershipStore.GetCurrent()!;
+                Assert.Equal(made.RecordHash, held.RecordHash);
+                Assert.Equal(carried, MembershipChain.RecordFor(2)!.RecordHash == held.RecordHash);
+
+                await Apply(39);
+                var next = new Block { Height = 40, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
+                next.MembershipRecord = Signed(new CasterMembershipRecord
+                {
+                    RecordSeq = held.RecordSeq + 1, EffectiveFromHeight = next.Height, PrevRecordHash = held.RecordHash,
+                    ChangeType = CasterMembershipStore.BootstrapResetChangeType, Casters = made.Casters,
+                });
+                Assert.Equal(carried ? VreeElection.CarriedVerdict.Valid : VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(next));
+            }
+            finally { foreach (var seed in seeds) Globals.BootstrapCasterAddresses.Remove(seed.Address); }
         }
 
         /// <summary>The membership chain from block 1, as on a new chain, put back at the end.</summary>
         private sealed class AnchoredFromTheStart : IDisposable
         {
-            private readonly (long, long, long, long, string, string) _prior = (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight,
-                Globals.ReportV3RemainderRulesHeight, Globals.MembershipRunFormHeight, Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson);
+            private readonly (long, long, long, long, string, string, long, long) _prior = (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight,
+                Globals.ReportV3RemainderRulesHeight, Globals.MembershipRunFormHeight, Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson,
+                Globals.VreeActivationHeight, Globals.CertEnforceHeight);
 
-            public AnchoredFromTheStart() =>
+            public AnchoredFromTheStart()
+            {
                 Globals.MembershipChainHeight = Globals.MembershipChainStartRequiredHeight = Globals.ReportV3RemainderRulesHeight = Globals.MembershipRunFormHeight = 1;
+                Globals.VreeActivationHeight = 1;
+                Forget();
+            }
+
+            private static void Forget()
+            {
+                MembershipChain.ResetForTests();
+                CasterMembershipStore.InvalidateCache();
+            }
 
             public void Pin(CasterMembershipRecord anchor, bool shipped) =>
                 (Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = (anchor.RecordHash, shipped ? Newtonsoft.Json.JsonConvert.SerializeObject(anchor) : "");
 
-            public void Dispose() =>
+            public void Dispose()
+            {
                 (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight, Globals.ReportV3RemainderRulesHeight, Globals.MembershipRunFormHeight,
-                    Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = _prior;
+                    Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson, Globals.VreeActivationHeight, Globals.CertEnforceHeight) = _prior;
+                Forget();
+            }
         }
 
         private const long LaterRegisters = 480;
