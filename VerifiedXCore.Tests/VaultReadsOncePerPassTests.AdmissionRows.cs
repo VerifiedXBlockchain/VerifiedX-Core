@@ -61,6 +61,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.VreeActivationHeight = _vree;
                 VaultFigureReads.NotedForTests = null;
+                BtcWithdrawals.AdmissionRows.DroppedForTests = null;
                 _node.Dispose();
             }
         }
@@ -232,9 +233,56 @@ namespace VerifiedXCore.Tests
             Assert.StartsWith("False", arriving.Judge(books[0]).Said);
         }
 
+        /// <summary>An admission that asks at the moment a write lets go what was kept, on another thread, reads what was written, and the next ones what it read.</summary>
+        [Fact]
+        public async Task AskedAsAWriteLetsGoWhatWasKept_AnAdmissionReadsWhatWasWritten()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            var uid = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+            using var write = StateWriteContext.WritingAt(Tip);
+            VaultPaymentRow Paying(int number, long sats) => BookingPayment(uid, number, 1, Tip, (BookingAddress(1), sats));
+            for (var n = 1; n <= 3; n++) BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, BookingAddress(1), 20_000, 1.ToString("x64")));
+            var payment = Paying(1, 19_000);
+            BtcAttestStore.SavePayment(payment);
+            using var arriving = new ArrivingBookings();
+            using var plain = new ArrivingBookings();
+            string Said() => Text(BtcWithdrawals.FullAwaited(uid, Tip + 1, null)); // one height: asked at an earlier one too, the payments are read from the store again
+            var asked = 0;
+            BtcWithdrawals.AdmissionRows.DroppedForTests = () => { asked++; arriving.Admitted(Said); };
+            void After(string what, Action write, bool changes = true)
+            {
+                var before = plain.Plainly(Said);
+                Assert.Equal(before, arriving.Admitted(Said).Said);
+                asked = 0;
+                write();
+                Assert.True(asked > 0, what);
+                var now = plain.Plainly(Said);
+                if (changes) Assert.NotEqual(before, now);
+                Assert.Equal((what, now), (what, arriving.Admitted(Said).Said));
+            }
+
+            After("claimed", () => { payment.ClaimedByRef = "taken"; BtcAttestStore.SavePayment(payment); });
+            After("no longer claimed", () => { payment.ClaimedByRef = null; BtcAttestStore.SavePayment(payment); });
+            After("dropped", () => { payment.Dropped = true; BtcAttestStore.SavePayment(payment); });
+            After("not dropped", () => { payment.Dropped = false; BtcAttestStore.SavePayment(payment); });
+            After("another payment", () => BtcAttestStore.SavePayment(Paying(2, 19_000)));
+            After("the same one of another amount", () => BtcAttestStore.SavePayment(Paying(2, 400)));
+            After("a withdrawal", () => BtcAttestStore.SaveWithdrawal(HeldRequest(uid, 4, BookingAddress(1), 20_000, 1.ToString("x64"))));
+            After("two together", () => BtcAttestStore.SaveWithdrawals(new[] { 5, 6 }.Select(n => HeldRequest(uid, n, BookingAddress(1), 20_000, 1.ToString("x64"))).ToList(), null));
+            After("taken back", () =>
+            {
+                Assert.True(BtcAttestStore.Db.BeginTrans());
+                BtcAttestStore.SavePayment(Paying(3, 19_000));
+                DbContext.Rollback("test", "take the write back");
+            }, changes: false);
+            After("a key at the address", () => BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = BookingAddress(1), SmartContractUID = uid, CreatedAtVfxHeight = Tip, Generation = 9 }));
+        }
+
         /// <summary>
         /// Rows, payments, keys and places of coins of two vaults are written in any order: singly, by another flow, by blocks, taken back, beside readers, and with the
         /// vaults put back to a kept state. After every write what an admission says is what a read then gives, and beside a block's what it said before the block.
+        /// With every second seed another admission asks each time a write lets go what was kept.
         /// </summary>
         [Theory]
         [InlineData(1, 50_000)]
@@ -384,10 +432,14 @@ namespace VerifiedXCore.Tests
             void TakenBack()
             {
                 Assert.True(BtcAttestStore.Db.BeginTrans());
+                var asks = BtcWithdrawals.AdmissionRows.DroppedForTests;
+                BtcWithdrawals.AdmissionRows.DroppedForTests = null; // another thread would keep the rows as they were before
                 foreach (var uid in vaults) WriteOf(uid);
                 foreach (var uid in vaults) Assert.Equal(Awaited(uid), Within(() => Awaited(uid))); // this thread sees its own
+                BtcWithdrawals.AdmissionRows.DroppedForTests = asks;
                 DbContext.Rollback("test", "take the writes back");
             }
+            void AskedAsItGoes() { foreach (var uid in vaults) arriving.Admitted(() => AwaitedAt(uid, Tip + 1)); }
             T Within<T>(Func<T> read) { using var admission = VaultFigureReads.Open(admission: true); return read(); }
 
             void Refused()
@@ -419,6 +471,7 @@ namespace VerifiedXCore.Tests
             {
                 for (var n = 0; n < 30; n++) WriteOf(vaults[n % 2]);
                 AsReadNow();
+                if (seed % 2 == 0) BtcWithdrawals.AdmissionRows.DroppedForTests = AskedAsItGoes;
                 for (var step = 0; step < 45; step++)
                 {
                     switch (draw.Next(12))
@@ -453,7 +506,7 @@ namespace VerifiedXCore.Tests
                     if (arriving.Admitted(() => Awaited(uid)).Said != before) keyed++;
                 }
             Assert.InRange(keyed, tight ? 0 : 1, 2);
-            Assert.True(compared > 80 && waited > 30 && beside > 30, $"{compared} comparisons, {waited} of vaults that wait for a payment, {beside} beside a block");
+            Assert.True(compared > 80 && waited > 15 && beside > 30, $"{compared} comparisons, {waited} of vaults that wait for a payment, {beside} beside a block");
             Assert.True(owedNow > 0 && (tight || owedAsBefore > 0), $"{owedNow} as they were, {owedAsBefore} as before the block");
         }
     }

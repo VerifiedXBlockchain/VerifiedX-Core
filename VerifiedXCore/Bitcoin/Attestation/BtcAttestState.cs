@@ -1103,11 +1103,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keysVersionOf.Clear();
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
-            if (vault != null) VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
-            else if (!nothingTakenBack) VaultFigureReads.EveryVaultChanged(db ?? Db);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
             var written = Interlocked.Increment(ref _payoutWrites);
+            // After the counts: whoever asks once this is let go takes nothing that went by the old ones.
+            if (vault != null) VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
+            else if (!nothingTakenBack) VaultFigureReads.EveryVaultChanged(db ?? Db);
             if (vault != null && (db ?? Db) is { } store) BtcWithdrawals.PayoutRows.NoteKeySaved(written, store, vault);
             NoteWritten(keepsHeldCoins: false, ofCoins: vault == null);
         }
@@ -2387,10 +2388,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void AfterPaymentWritten(VaultPaymentRow row, LiteDatabase? db, bool added, long began, bool sameWindow)
         {
             BtcWithdrawals.NoteReportPaymentWritten(row, db);
-            var ended = Interlocked.Increment(ref _payoutWrites);
-            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, row, sameWindow);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
             Interlocked.Increment(ref _paymentSizesVersion); // the sums too were committed only now
+            // Only then is what was worked out from them let go: whoever asks from here on reads the payment as it is written.
+            var ended = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, row, sameWindow);
             NotePaymentWrite(); // and after, as for a coin
         }
 

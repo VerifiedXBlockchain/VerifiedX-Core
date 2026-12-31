@@ -118,7 +118,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (key == null) DropAll();
                     else if (_vaults.Remove(key, out var kept)) _keptOfAll -= kept._counted;
                 }
+                DroppedForTests?.Invoke();
             }
+
+            /// <summary>Test seam: runs in the writer's flow each time what is kept was let go, before the write returns.</summary>
+            internal static Action? DroppedForTests;
 
             /// <summary>A block has begun to write rows of the vault, and lets go what is kept of them when it is through.</summary>
             public static void WrittenByABlock(LiteDatabase store, string vault)
