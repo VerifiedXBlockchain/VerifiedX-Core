@@ -766,6 +766,8 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static async Task<bool> ApplyAndSettleAsync(Block block)
         {
+            // What this node's checks of arriving transactions keep of a vault ends once for all the block writes of it, not at each write.
+            using var vaultWrites = Bitcoin.Attestation.VaultFigureReads.ForABlocksWrites();
             var stateApplied = await ApplyStateAsync(block);
             if (!stateApplied)
             {

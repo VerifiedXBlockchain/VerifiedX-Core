@@ -1087,7 +1087,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keysVersionOf.Clear();
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
-            VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
+            VaultFigureReads.TransferInputsChanged(db ?? Db, vault, replaced: vault == null);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
             var written = Interlocked.Increment(ref _payoutWrites);
