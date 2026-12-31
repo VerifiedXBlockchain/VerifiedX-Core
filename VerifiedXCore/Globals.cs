@@ -750,6 +750,14 @@ namespace VerifiedXCore
         public const long PaymentNamedExactlyTestnetHeight = long.MaxValue;
 
         /// <summary>
+        /// From this height a block carries at most Services.BlockWithdrawalCap.MaxBookingsPerBlock payment bookings, and a block built
+        /// here takes one of every vault's in turn. On mainnet it starts no later than bookings do (OrphanedPaymentBookingHeight).
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long PaymentBookingsPerBlockHeight = long.MaxValue;
+        public const long PaymentBookingsPerBlockTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a token icon (TokenFeature.TokenImageBase) in any contract body a transaction carries is empty or
         /// a PNG or JPEG image of at most Utilities.TokenIconFormat.MaxBytes bytes, checked by its signature and structure
         /// (TokenIconFormat). Wallets draw the icon of every token their addresses hold. A tightening rule: a node without it
