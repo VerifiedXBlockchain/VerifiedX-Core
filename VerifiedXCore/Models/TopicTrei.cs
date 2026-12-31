@@ -397,8 +397,9 @@ namespace VerifiedXCore.Models
                                     var function = (string)jobj["Function"];
                                     Vote vote = jobj["Vote"].ToObject<Vote>();
 
-                                    // As the apply counts it: by its function, on the topic in any case of its letters, the first vote of an address.
-                                    if (string.Equals(vote.TopicUID, topic.TopicUID, StringComparison.OrdinalIgnoreCase) && Vote.Counts(function, block.Height) && voted.Add(vote.Address))
+                                    // As the apply counts it: by its function, on the topic in any case of its letters, and from the height the first vote of an address.
+                                    if (string.Equals(vote.TopicUID, topic.TopicUID, StringComparison.OrdinalIgnoreCase) && Vote.Counts(function, block.Height)
+                                        && (block.Height < Globals.VoteIsTopicVoteHeight || voted.Add(vote.Address)))
                                     {
                                         topicVotes.Add(vote);
                                     }

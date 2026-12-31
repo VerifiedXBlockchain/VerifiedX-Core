@@ -38,12 +38,12 @@ namespace VerifiedXCore.Tests
             return topic.TopicUID;
         }
 
-        /// <summary>A yes from <paramref name="sender"/>, in its own name unless another is given; no Function at all when that is null.</summary>
-        private static Transaction AVote(Key sender, string topic, string? function = "TopicVote()", string? name = null)
+        /// <summary>A yes (or <paramref name="type"/>) from <paramref name="sender"/>, in its own name unless another is given; no Function at all when that is null.</summary>
+        private static Transaction AVote(Key sender, string topic, string? function = "TopicVote()", string? name = null, VoteType type = VoteType.Yes)
         {
             var data = new JObject();
             if (function != null) data["Function"] = function;
-            data["Vote"] = JObject.FromObject(new Vote { TopicUID = topic, Address = name ?? sender.Address, VoteType = VoteType.Yes });
+            data["Vote"] = JObject.FromObject(new Vote { TopicUID = topic, Address = name ?? sender.Address, VoteType = type });
             return Sign(new Transaction
             {
                 FromAddress = sender.Address, ToAddress = "Vote_Base", Amount = 0.0M, Nonce = StateOf(sender.Address).Nonce, TransactionType = TransactionType.VOTE,
@@ -141,6 +141,25 @@ namespace VerifiedXCore.Tests
                 TopicTrei.UpdateTopic(row);
                 await TopicTrei.AuditTopic(topic);
                 Assert.Equal(applied, Tally(topic));
+            });
+        }
+
+        /// <summary>A vote the apply did not save below the height does not stand for the one its address casts from the height on.</summary>
+        [Fact]
+        public async Task TheRecountOfATopic_CountsTheVoteCastFromTheHeightOn()
+        {
+            await Start();
+            await WithTopicVotesFrom(Tip + 2, async () =>
+            {
+                var (sender, second, voter, topic) = (Funded(6_000M), Funded(6_000M), Funded(6_000M), AnOpenTopic());
+                await Apply(Tip + 1, AVote(sender, topic, "X()", voter.Address.ToLowerInvariant()), AVote(second, topic, "X()", voter.Address, VoteType.No));
+                BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+                await Apply(Tip + 1, AVote(voter, topic));
+                BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+                Assert.Equal((2, $"{voter.Address.ToLowerInvariant()},{voter.Address}"), Tally(topic));
+
+                await TopicTrei.AuditTopic(topic);
+                Assert.Equal(2, TopicTrei.GetSpecificTopic(topic)!.VoteYes);
             });
         }
 
