@@ -393,7 +393,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int NotedPerBlock = 5_000;
         public const int NotedRowCharge = 25;
-        /// <summary>Tests only: a smaller <see cref="NotedPerBlock"/>.</summary>
+        /// <summary>The most one withdrawal, exit part or sweep counts for being fixed: on as many coins as a transaction spends.</summary>
+        private const int LargestFix = PinFixCharge + PinCoinWriteCharge * BtcCanonicalWithdrawal.MaxInputs;
+        /// <summary>
+        /// From Globals.SweepsInTurnHeight each row noted counts what fixing it did (<see cref="PinFixCharge"/> and <see cref="PinCoinWriteCharge"/>
+        /// for each coin), up to all that lets a block fix any: the block's budget, the budget of its own that refunding exit parts has
+        /// (<see cref="CountPinWorkApart"/>), the sweeps' allowance, and the fix that may pass a budget once, for the start's half, the rest of the
+        /// block and the refunds. So those fixed in a block are noted at the next one's start, and none are left over to be read again for
+        /// every figure of their vault. An exit is fixed on all of its vaults at once and can pass a budget by more than one fix. There is
+        /// room for that: every try counts more than its fix, and the refunds come once in <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks.
+        /// </summary>
+        internal static int NotedPerBlockInTurns => 2 * (PinCoinReadBudgetForTests ?? PinCoinReadBudget) + SweepAllowance + 3 * LargestFix;
+        /// <summary>Tests only: a smaller <see cref="NotedPerBlock"/> or <see cref="NotedPerBlockInTurns"/>.</summary>
         internal static int? NotedPerBlockForTests;
         /// <summary>Tests only: a smaller budget.</summary>
         internal static int? PinCoinReadBudgetForTests;

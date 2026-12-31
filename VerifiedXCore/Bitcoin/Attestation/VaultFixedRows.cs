@@ -14,7 +14,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private Row[] _rows;
         private readonly Dictionary<string, int> _sweptKeys;
         private readonly Dictionary<string, string> _shared = new(StringComparer.Ordinal);
-        private long _sweepFees, _sweepFeesAtCeiling;
+        private long _sweepFees, _sweepFeesAtCeiling, _sweptSum;
 
         /// <summary>Tests only: every sweep is opened, as one whose coins are not noted yet is.</summary>
         internal static bool SumNothingForTests;
@@ -35,7 +35,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var copy = new VaultFixedRows((Row[])_rows.Clone(), Count, new(_sweptKeys, StringComparer.Ordinal))
             {
-                Transactions = Transactions, CoinsNamed = CoinsNamed, Bytes = Bytes, _sweepFees = _sweepFees, _sweepFeesAtCeiling = _sweepFeesAtCeiling,
+                Transactions = Transactions, CoinsNamed = CoinsNamed, Bytes = Bytes, _sweepFees = _sweepFees, _sweepFeesAtCeiling = _sweepFeesAtCeiling, _sweptSum = _sweptSum,
             };
             foreach (var (text, same) in _shared) copy._shared[text] = same;
             return copy;
@@ -57,6 +57,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The keys the summed sweeps empty.</summary>
         public IReadOnlyCollection<string> SweptKeys => _sweptKeys.Keys;
+
+        /// <summary>One number for all the coins the summed sweeps spend, to compare with that of the coins held for sweeps (BtcAttestStore.TryFreedOfSweeps).</summary>
+        internal long SweptSum => _sweptSum;
 
         /// <summary>Every row that is not a summed sweep.</summary>
         public IEnumerable<FixedWithdrawal> NotSummed()
@@ -85,15 +88,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return swept;
         }
 
-        // Test the sweeps against the free set without going through the free coins again.
-        internal bool SweepsAny(Func<PackedCoin, bool> free)
+        internal void EachSweptCoin(Action<PackedCoin> each)
         {
-            if (_sweptKeys.Count == 0) return false;
-            for (int i = 0; i < Count; i++)
+            for (var i = 0; i < Count; i++)
                 if (_rows[i].Summed)
-                    foreach (var coin in _rows[i].PackedCoins)
-                        if (free(coin)) return true;
-            return false;
+                    foreach (var coin in _rows[i].PackedCoins) each(coin);
         }
 
         /// <summary>The row of this reference; null when it is not among them.</summary>
@@ -157,6 +156,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             _sweepFees += sign * opened.Says.NewestFeeSats;
             _sweepFeesAtCeiling += sign * Math.Max(opened.Says.NewestFeeSats, BtcWithdrawals.SweepFeeAtCeiling(opened.NewestCoins.Count, opened.Says.CoinSats!.Sum()));
+            foreach (var coin in row.PackedCoins) _sweptSum = unchecked(_sweptSum + sign * BtcAttestStore.SweptNumber(coin));
             var key = opened.Says.CoinsKeyScriptHex!;
             var left = _sweptKeys.GetValueOrDefault(key) + sign;
             if (left == 0 || left == 1 && sign == 1) Bytes += sign * (96L + 2L * key.Length);
@@ -188,6 +188,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 coin = packs ? System.Runtime.InteropServices.MemoryMarshal.Read<PackedCoin>(bytes) : default;
                 return packs;
             }
+
+            public string Outpoint => KeptPaymentsCache.OutpointOf(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref System.Runtime.CompilerServices.Unsafe.AsRef(in this), 1)));
         }
 
         /// <summary>

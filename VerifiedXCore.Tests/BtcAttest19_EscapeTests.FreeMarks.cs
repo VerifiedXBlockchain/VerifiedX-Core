@@ -19,7 +19,7 @@ namespace VerifiedXCore.Tests
             SeedCoins(uid, script, 3, i => 100_000 + i);
             using var reads = CountedAttestStore.Install(DbContext.OpenAttestation);
             var db = BtcAttestStore.Db;
-            BtcAttestStore.FreeSet Read() => BtcAttestStore.FreeForSweep(uid, script, true, db);
+            VaultFixedRows.ByKey Read() => BtcAttestStore.FreeValues(uid, script, true, db);
 
             Assert.True(db.BeginTrans());
             try
@@ -57,8 +57,7 @@ namespace VerifiedXCore.Tests
             var reads = BridgeStoreReads.OpenAttestation();
             var db = BtcAttestStore.Db;
             var limit = TimeSpan.FromSeconds(30);
-            BtcAttestStore.FreeSet Read() => BtcAttestStore.FreeForSweep(uid, script, true, db);
-            static long[] Values(BtcAttestStore.FreeSet set) => set.Coins.Select(c => c.ValueSats).ToArray();
+            VaultFixedRows.ByKey Read() => BtcAttestStore.FreeValues(uid, script, true, db);
 
             // Keep a reader on the original versions of both collections, without warming the free set.
             Assert.True(db.BeginTrans());
@@ -80,8 +79,8 @@ namespace VerifiedXCore.Tests
                     finally { if (caller) Assert.True(db.Rollback()); }
                 }).WaitAsync(limit).GetAwaiter().GetResult();
                 reads.BeforeQuery = null;
-                Assert.Equal(new long[] { 200_000, 200_000 }, Values(during));
-                Assert.Equal(new long[] { 300_000, 100_000 }, Values(Read()));
+                Assert.Equal(new long[] { 200_000, 200_000 }, ValuesOf(during));
+                Assert.Equal(new long[] { 300_000, 100_000 }, ValuesOf(Read()));
                 if (!caller) Assert.True(marks >= 6);
             }
             finally
@@ -89,7 +88,7 @@ namespace VerifiedXCore.Tests
                 reads.BeforeQuery = null;
                 Assert.True(db.Rollback());
             }
-            Assert.Equal(new long[] { 200_000, 200_000 }, Values(Read()));
+            Assert.Equal(new long[] { 200_000, 200_000 }, ValuesOf(Read()));
         }
 
         [Theory]
@@ -103,7 +102,7 @@ namespace VerifiedXCore.Tests
             var script = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
             SeedTrade(uid, early ? null : script);
             var db = BtcAttestStore.Db;
-            long[] Values() => BtcAttestStore.FreeForSweep(uid, script, true, db).Coins.Select(c => c.ValueSats).ToArray();
+            long[] Values() => ValuesOf(BtcAttestStore.FreeValues(uid, script, true, db));
 
             Assert.True(db.BeginTrans());
             try
@@ -117,6 +116,8 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new long[] { 200_000, 200_000 }, Values());
         }
+
+        private static long[] ValuesOf(VaultFixedRows.ByKey free) => Enumerable.Range(1, free.Count).Select(free.Value).ToArray();
 
         private static void SeedTrade(string uid, string? script)
         {

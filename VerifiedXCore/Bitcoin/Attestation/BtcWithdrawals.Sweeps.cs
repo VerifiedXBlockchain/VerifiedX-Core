@@ -339,13 +339,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A fixed sweep's inputs must be left out even if a rewind has freed one.
             // If a key is unknown, keep the original walk. Below the height its order matters too.
-            var sweeping = new HashSet<string>(all?.SweptKeys ?? Array.Empty<string>(), StringComparer.Ordinal);
-            if (movableOnly && useTotals)
-                foreach (var input in fixedFor)
-                {
-                    if (coinsOfFixed.GetValueOrDefault(input).KeyScriptHex is not { } script) { useTotals = false; break; }
-                    sweeping.Add(script);
-                }
+            useTotals = useTotals && movableOnly && !fixedFor.Any(input => coinsOfFixed.GetValueOrDefault(input).KeyScriptHex == null);
+            var keys = useTotals ? BtcAttestStore.CoinsByKey(scUID, db) : new();
+            Dictionary<string, List<long>>? freed = null;
+            useTotals = useTotals && BtcAttestStore.TryFreedOfSweeps(scUID, all, fixedFor, keys, db, out freed);
 
             long SweepFee(string script, int count, long sats)
             {
@@ -359,37 +356,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
             else if (!useTotals) free = BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db).ToList();
             else
             {
-                string? first = null;
-                foreach (var key in BtcAttestStore.CoinsByKey(scUID, db))
+                foreach (var key in keys)
                 {
                     var script = key.ScriptHex;
                     if (key.FreeCount == 0 || key.Stranded || !(key.Retired || (currentDue && script == current.ScriptHex))) continue;
                     var held = toMove.GetValueOrDefault(script);
                     var noted = heldByKey.GetValueOrDefault(script);
-                    var count = key.FreeCount + (held?.Count ?? 0) + (noted?.Count ?? 0);
+                    // Less those a fixed sweep spends. The coins that name no script are the first key's.
+                    var ofSweeps = freed == null ? null : freed.GetValueOrDefault(script, new()).Concat(key.EarlyMark == 0 ? new() : freed.GetValueOrDefault("", new())).ToList();
+                    var (freeCount, freeSats) = (key.FreeCount - (ofSweeps?.Count ?? 0), key.FreeSats - (ofSweeps?.Sum() ?? 0));
+                    // Read beside a writer they may not belong together. The figure is read again then, but must not fail here.
+                    var agree = freeCount >= 0 && freeSats >= 0;
+                    var count = freeCount + (held?.Count ?? 0) + (noted?.Count ?? 0);
                     // MovableSweeps sorts the coins to split them into groups. For one group
                     // only its count and total enter the fee and the minimum output check.
-                    if (count <= BtcCanonicalWithdrawal.MaxInputs && !sweeping.Contains(script))
+                    if (agree && count <= BtcCanonicalWithdrawal.MaxInputs)
                     {
-                        var sats = key.FreeSats + (held?.Sum() ?? 0) + (noted?.Total ?? 0);
+                        var sats = freeSats + (held?.Sum() ?? 0) + (noted?.Total ?? 0);
                         if (BtcCanonicalWithdrawal.VSize((int)count) * SweepFeeRate <= sats - BtcCanonicalWithdrawal.DustSats)
                             fees += SweepFee(script, (int)count, sats);
                         heldByKey.Remove(script);
                         toMove.Remove(script);
                         continue;
                     }
-                    first ??= BtcAttestStore.FirstScriptRowForVault(scUID, db)?.ScriptHex;
-                    var set = BtcAttestStore.FreeForSweep(scUID, script, script == first, db);
-                    // Merge the free and payment values before cutting groups. A rewind can put
-                    // a sweep input back among the free coins. Only then must it be taken out.
-                    if (KeyOfScript(script) is { } row && row.ScriptHex == script && Moves(row) &&
-                        (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0 && !set.Overlaps(fixedFor, all))
+                    // Merge the free and payment values before cutting groups.
+                    var values = agree && KeyOfScript(script) is { } row && row.ScriptHex == script && Moves(row)
+                        && (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0 ? BtcAttestStore.FreeValues(scUID, key, db) : null;
+                    if (ofSweeps is { Count: > 0 }) values = values?.Changed(ofSweeps.ConvertAll(sats => -sats));
+                    if (values != null)
                     {
-                        foreach (var (inputs, sats) in set.Values.Sweeps(held, noted)) fees += SweepFee(script, inputs, sats);
+                        foreach (var (inputs, sats) in values.Sweeps(held, noted)) fees += SweepFee(script, inputs, sats);
                         heldByKey.Remove(script);
                         toMove.Remove(script);
                     }
-                    else free.AddRange(set.Coins);
+                    else free.AddRange(BtcAttestStore.FreeCoinsForSweep(scUID, script, key.EarlyMark != 0, db));
                 }
             }
             var freedOfSweeps = all?.SweptAmong(free.Select(c => c.Outpoint)) ?? new HashSet<string>();

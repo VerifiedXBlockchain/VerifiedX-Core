@@ -15,8 +15,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Prefix sums of the largest inputs first. Their differences give the individual values too.
             private readonly List<long> _sats = new() { 0 };
             internal bool Exit { get; private set; }
-            internal int Count => _parts is { Count: > 0 } ? _parts[^1].End : _sats.Count - 1;
-            internal long Total => _parts is { Count: > 0 } ? _parts[^1].Total : _sats[^1];
+            internal int Count => _parts is { Length: > 0 } ? _parts[^1].End : _sats.Count - 1;
+            internal long Total => _parts is { Length: > 0 } ? _parts[^1].Total : _sats[^1];
 
             internal void Add(bool exit, long sats)
             {
@@ -30,7 +30,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 for (var i = 1; i <= Count; i++) _sats[i] += _sats[i - 1];
             }
 
-            private long Value(int i) => Prefix(i) - Prefix(i - 1);
+            /// <summary>The value of the i-th largest, from 1.</summary>
+            internal long Value(int i) => Prefix(i) - Prefix(i - 1);
 
             // Split a group between two descending ranges. Take another from this one while its
             // next value beats the smallest one taken from the second. Equal values give the same sum.

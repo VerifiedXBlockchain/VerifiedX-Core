@@ -242,7 +242,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             static string Text(VaultFixedRows rows) => Newtonsoft.Json.JsonConvert.SerializeObject(new
             {
-                rows.Count, rows.Transactions, rows.CoinsNamed, rows.Bytes, Fees = rows.SweepFees(false), AtCeiling = rows.SweepFees(true), Keys = rows.SweptKeys.OrderBy(k => k, StringComparer.Ordinal), All = rows.All(),
+                rows.Count, rows.Transactions, rows.CoinsNamed, rows.Bytes, Fees = rows.SweepFees(false), AtCeiling = rows.SweepFees(true), Keys = rows.SweptKeys.OrderBy(k => k, StringComparer.Ordinal), rows.SweptSum, All = rows.All(),
             });
             var (a, b) = (Text(kept), Text(read));
             if (a != b) throw new InvalidOperationException($"The fixed rows kept of {scUID} are not the store's.\nkept: {a}\nread: {b}");

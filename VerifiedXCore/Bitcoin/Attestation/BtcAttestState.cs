@@ -1274,7 +1274,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A vault's free coins of at least <paramref name="fromSats"/> under one script, the largest first, and no smaller one read.
         /// <paramref name="withScriptless"/>: also the coins recorded without a script, which are its first key's.
         /// </summary>
-        public static List<VaultCoinRow> FreeCoinsWorth(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db = null)
+        public static List<VaultCoinRow> FreeCoinsWorth(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db = null) =>
+            FreeCoinsFrom(scUID, scriptHex, withScriptless, fromSats, db)
+                .OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+
+        // The same coins one after the other, for a caller that needs only something of each: a key can have a million.
+        private static IEnumerable<VaultCoinRow> FreeCoinsFrom(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db)
         {
             var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
             var last = (9_000_000_000_000_000_000 - Math.Max(1, fromSats)).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
@@ -1282,8 +1287,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 col.Find(DbQuery.Between(FreeCoinsLargestIndexExpression, key + "|", key + "|" + last + "|" + new string('9', 20)))
                     .Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= fromSats && c.SmartContractUID == scUID && string.Equals(c.ScriptHex, script, StringComparison.Ordinal));
             var found = Of(scriptHex.Length <= 200 ? scriptHex : "|long", scriptHex);
-            if (withScriptless) found = found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null));
-            return found.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+            return withScriptless ? found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null)) : found;
         }
 
         /// <summary>

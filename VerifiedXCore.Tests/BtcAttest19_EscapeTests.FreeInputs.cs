@@ -114,7 +114,10 @@ namespace VerifiedXCore.Tests
             var second = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
             SeedCoins(uid, second, 63, i => 800 + i, tag: "new");
             ReplaceTheKey(uid);
-            var points = BtcAttestStore.FreeCoinsOf(uid).Select(c => c.Outpoint).ToArray();
+            // The inputs of the fixed sweeps too: one that is free, as a rewind may leave it, is not to be moved again.
+            var sweeps = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned).Where(r => r.IsSweep).ToDictionary(r => r.LiveCoins().Single(), r => r.Ref);
+            var points = BtcAttestStore.FreeCoinsOf(uid).Select(c => c.Outpoint).Concat(Enumerable.Repeat(sweeps.Keys, 30).SelectMany(o => o)).ToArray();
+            var (freed, held) = (0, 0);
             void Check()
             {
                 var db = BtcAttestStore.Db;
@@ -122,16 +125,17 @@ namespace VerifiedXCore.Tests
                 {
                     var first = script == key.ScriptHex;
                     var fresh = BtcAttestStore.FreeCoinsWorth(uid, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, db);
-                    var kept = BtcAttestStore.FreeForSweep(uid, script, first, db);
-                    Assert.Equal(fresh.Select(c => (c.Outpoint, c.ValueSats, c.ScriptHex)), kept.Coins.Select(c => (c.Outpoint, c.ValueSats, c.ScriptHex)));
+                    var kept = BtcAttestStore.FreeValues(uid, script, first, db);
+                    Assert.Equal(fresh.Select(c => c.ValueSats), ValuesOf(kept));
                     Assert.Equal(BtcCanonicalWithdrawal.MovableSweeps(fresh.Select(c => c.ValueSats), BtcWithdrawals.SweepFeeRate).ToArray(),
-                        kept.Values.Sweeps(null).ToArray());
+                        kept.Sweeps(null).ToArray());
                 }
                 Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(uid, db, Tip + 1, useTotals: false),
                     BtcWithdrawals.ReadSweepFeesAhead(uid, db, Tip + 1));
+                if (BtcAttestStore.CoinsAt(sweeps.Keys, db).Values.Any(c => c.Status == VaultCoinStatus.Unspent)) freed++; else held++;
             }
             Check();
-            for (int turn = 0; turn < 80; turn++)
+            for (int turn = 0; turn < 120; turn++)
             {
                 var db = BtcAttestStore.Db;
                 Assert.True(db.BeginTrans());
@@ -146,7 +150,7 @@ namespace VerifiedXCore.Tests
                         {
                             0 => VaultCoinStatus.Pinned, 1 => VaultCoinStatus.Spent, _ => VaultCoinStatus.Unspent
                         };
-                        next.PinnedToRef = next.Status == VaultCoinStatus.Pinned ? "pin" : null;
+                        next.PinnedToRef = next.Status == VaultCoinStatus.Pinned ? sweeps.GetValueOrDefault(point, "pin") : null;
                         if (step == 0) next.ScriptHex = new[] { null, key.ScriptHex, second }[rnd.Next(3)];
                         if (step == 1) next.ValueSats = new long[] { 575, 576, 2_000, 10_000 }[rnd.Next(4)];
                         BtcAttestStore.SaveCoin(next, was);
@@ -157,6 +161,14 @@ namespace VerifiedXCore.Tests
                         row.StrandedSinceVfxHeight = row.StrandedSinceVfxHeight == 0 ? Tip : 0;
                         BtcAttestStore.SaveScript(row);
                     }
+                    // Now and then every sweep holds its input again.
+                    if (turn % 8 == 0)
+                        foreach (var (point, sweep) in sweeps)
+                        {
+                            var next = BtcAttestStore.Coin(point)!;
+                            (next.Status, next.PinnedToRef) = (VaultCoinStatus.Pinned, sweep);
+                            BtcAttestStore.SaveCoin(next, BtcAttestStore.Coin(point));
+                        }
                     Check();
                     if (turn % 5 == 0) Assert.True(db.Rollback());
                     else Assert.True(db.Commit());
@@ -173,6 +185,7 @@ namespace VerifiedXCore.Tests
                 }
                 if (turn % 5 == 0) Check();
             }
+            Assert.True(freed >= 20 && held >= 5, $"{freed} with an input free, {held} with each held");
         }
 
         [Fact]
@@ -192,7 +205,7 @@ namespace VerifiedXCore.Tests
             BtcAttestStore.SaveScript(BtcAttestStore.ScriptRow(script)!, other);
             var point = BtcAttestStore.FreeCoinsOf(uid)[0].Outpoint;
             BtcAttestStore.SaveCoin(BtcAttestStore.Coin(point)!, null, other);
-            BtcAttestStore.FreeSet Read(LiteDatabase db) => BtcAttestStore.FreeForSweep(uid, script, true, db);
+            VaultFixedRows.ByKey Read(LiteDatabase db) => BtcAttestStore.FreeValues(uid, script, true, db);
             long Fees(LiteDatabase db)
             {
                 var fresh = BtcWithdrawals.ReadSweepFeesAhead(uid, db, Tip + 1, useTotals: false);
@@ -204,7 +217,8 @@ namespace VerifiedXCore.Tests
             var originalFee = Fees(store);
             var separateFee = Fees(other);
             Assert.True(originalFee > separateFee);
-            Assert.Single(separate.Coins);
+            Assert.Equal(1, separate.Count);
+            var value = BtcAttestStore.Coin(point)!.ValueSats;
             foreach (var commit in new[] { false, true })
             {
                 var changed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -233,7 +247,10 @@ namespace VerifiedXCore.Tests
                 try
                 {
                     await Task.WhenAny(changed.Task, writer).WaitAsync(TimeSpan.FromSeconds(30));
-                    Assert.Same(original, Read(store));
+                    // One set is kept for the key. It goes back to what this reader sees without reading a coin.
+                    var visited = BtcAttestStore.FreeCoinsVisitedForTests;
+                    Assert.Equal(ValuesOf(original), ValuesOf(Read(store)));
+                    Assert.InRange(BtcAttestStore.FreeCoinsVisitedForTests - visited, 0, 1);
                     Assert.Equal(originalFee, Fees(store));
                     Assert.Same(separate, Read(other));
                     Assert.Equal(separateFee, Fees(other));
@@ -246,7 +263,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(commit ? 110 : 111, Read(store).Count);
                 Assert.Equal(commit, Fees(store) < originalFee);
                 Assert.Equal(111, original.Count);
-                Assert.Contains(original.Coins, c => c.Outpoint == point);
+                Assert.Contains(value, ValuesOf(original));
+                Assert.Equal(!commit, ValuesOf(Read(store)).Contains(value));
                 Assert.Same(separate, Read(other));
             }
         }
@@ -271,32 +289,48 @@ namespace VerifiedXCore.Tests
             }
             for (int step = 0; step < 1_200; step++)
             {
-                var next = prior.CopyFree();
                 var adding = step < 600;
                 var index = adding ? -1 : random.Next(values.Count);
                 long value = adding ? (step % 2 == 0 ? 900 : random.Next(576, 100_000)) : values[index];
-                Assert.True(next.ChangeFree(adding ? value : -value));
+                var next = prior.Changed(new() { adding ? value : -value })!;
                 Check(prior);
                 if (adding) values.Add(value);
                 else values.RemoveAt(index);
                 prior = next;
             }
             Check(prior);
+
+            // Many at once, in one pass: as many as there are, or thousands, some of them coming and going in the same step.
+            foreach (var (count, step) in new[] { (3_000, 1), (1, 2), (2_500, 3), (5_000, 4), (40, 5), (9_000, 6) })
+            {
+                var changes = Enumerable.Range(0, count).Select(i => i % 3 == 0 ? 7_000L : random.Next(576, 100_000)).ToList();
+                var gone = values.OrderBy(_ => random.Next()).Take(step % 2 == 0 ? values.Count - 7 : values.Count / 3).ToList();
+                var before = values.ToList();
+                values.AddRange(changes);
+                gone.ForEach(value => values.Remove(value));
+                var next = prior.Changed(changes.Concat(gone.Select(value => -value)).Append(812).Append(-812).ToList())!;
+                Check(next);
+                Assert.Equal(before.Sum(), prior.Total);
+                Assert.Null(next.Changed(new() { -575 }));
+                Assert.Null(next.Changed(Enumerable.Repeat(-7_000L, values.Count(v => v == 7_000) + 1).ToList()));
+                prior = next;
+            }
+            Assert.Equal(0, prior.Changed(values.Select(value => -value).ToList())!.Count);
         }
 
         [Fact]
-        public async Task FreeInputsAfterALargeBatch_AreReadOnceAndKeptAgain()
+        public async Task FreeInputsAfterALargeBatch_AreNotReadAgain()
         {
             using var heights = new FixedRowHeights();
             await Start();
             var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
             var script = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
-            const int batch = 1_025, left = 55;
+            const int batch = 5_000, left = 55;
             SeedCoins(uid, script, batch + left, _ => 8_000);
             using var reads = CountedAttestStore.Install();
             var stored = BtcAttestStore.FreeCoinsOf(uid);
             var byPoint = BtcAttestStore.FreeCoinsOf(uid).ToDictionary(c => c.Outpoint);
-            BtcAttestStore.FreeSet Read() => BtcAttestStore.FreeForSweep(uid, script, true, null);
+            VaultFixedRows.ByKey Read() => BtcAttestStore.FreeValues(uid, script, true, null);
             var before = Read();
             BtcAttestStore.SaveCoinHolders(stored.Take(batch).Select(c =>
             {
@@ -308,7 +342,7 @@ namespace VerifiedXCore.Tests
             reads.Reset();
             var after = Read();
             Assert.Equal(left, after.Count);
-            Assert.Equal(left, reads.Documents(BtcAttestStore.Coins));
+            Assert.Equal(0, reads.Documents(BtcAttestStore.Coins));
             Assert.Same(after, Read());
             BtcAttestStore.SaveCoin(stored[0], byPoint[stored[0].Outpoint]);
             reads.Reset();
