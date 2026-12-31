@@ -140,7 +140,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public const int RememberedPaymentBlocks = 50_400;
         /// <summary>
         /// From Globals.SignedPaymentSettlesHeight, VFX blocks (about a day) a withdrawal whose coins a payment took that was signed on a
-        /// chain that was left waits for its own payment before it is refunded (<see cref="VaultWithdrawalState.Held"/>).
+        /// chain that was left waits for its own payment before it is refunded (<see cref="VaultWithdrawalState.Held"/>). From
+        /// Globals.SignedExitPaymentSettlesHeight also a bridge exit's part never fixed on coins, where another was paid by such a payment.
         /// </summary>
         public const int HeldForBookingBlocks = 7_200;
 
