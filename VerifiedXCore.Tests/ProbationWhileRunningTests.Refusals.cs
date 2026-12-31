@@ -152,6 +152,35 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AZeroAmountSignedAsZeroIsReadAsTheBlocksCheckReadsIt()
+        {
+            await Start();
+            await TakeBlocks(1);
+            using var clock = new RecoveryClock();
+            var prior = Globals.CanonicalInputHeight;
+            try
+            {
+                Globals.CanonicalInputHeight = long.MaxValue;
+                var from = NewKey();
+                var missing = PaymentForRecovery(from);
+                missing.Amount = 0M;
+                missing.Build();
+                missing.Signature = SignatureService.CreateSignature(missing.Hash, from.Key, from.Pub);
+                missing.Amount = 0.0M; // as a block carries it
+                Assert.NotEqual(missing.Hash, missing.GetHash());
+                var (_, reason) = await TransactionValidatorService.VerifyTX(missing, blockVerify: true, blockHeight: Globals.LastBlock.Height + 1);
+                Assert.Equal(TransactionValidatorService.NewAccountNoBalanceReason, reason);
+
+                Assert.False(await TakeABlock(missing));
+                Assert.Equal(1, BlockValidatorService.ConsecutiveTxFailures);
+                clock.Now += 60_000;
+                for (var i = 1; i < 10; i++) Assert.False(await TakeABlock(missing));
+                Assert.Single(clock.Scheduled);
+            }
+            finally { Globals.CanonicalInputHeight = prior; }
+        }
+
+        [Fact]
         public async Task CheckingABlockWithoutTakingItPreservesTheWaitForRecovery()
         {
             await Start();

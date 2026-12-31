@@ -216,7 +216,7 @@ namespace VerifiedXCore.Services
             {
                 if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                     return PrivateTransactionValidatorService.VerifyPrivateHash(tx, height);
-                if (tx.GetHash() != tx.Hash)
+                if (!TransactionValidatorService.StandardHashMatches(tx, height)) // as the block's own check reads it
                     return false;
                 if (Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
                     return tx.Signature == Bitcoin.Attestation.BtcAttestRules.SignatureSentinel;
