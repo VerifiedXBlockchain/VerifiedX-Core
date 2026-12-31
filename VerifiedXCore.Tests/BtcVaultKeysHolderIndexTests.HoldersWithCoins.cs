@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
@@ -104,9 +103,9 @@ namespace VerifiedXCore.Tests
             finally { FrostHolderIdentity.ForgetForTests(); }
         }
 
-        /// <summary>Whoever asks while the holders are worked out waits for that, and does not have it done beside it: of many who ask at once, two readings at most.</summary>
+        /// <summary>Whoever asks while the holders are worked out waits for that and does not have it done beside it: one reading, begun after they all asked, answers them all.</summary>
         [Fact]
-        public async Task ManyWhoAskAtOnce_ShareOneReading()
+        public void ManyWhoAskAtOnce_ShareOneReading()
         {
             const int keys = 80, asking = 24;
             for (var i = 0; i < keys; i++)
@@ -116,19 +115,29 @@ namespace VerifiedXCore.Tests
             }
             using var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
             FrostHolderIdentity.ForgetForTests();
+            var gate = typeof(FrostHolderIdentity).GetField("_liveGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
             try
             {
                 BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db);
                 counts.Reset();
-                using var together = new Barrier(asking);
-                var answers = await Task.WhenAll(Enumerable.Range(0, asking).Select(_ => Task.Factory.StartNew(() =>
+                var answers = new bool[asking];
+                var threads = Enumerable.Range(0, asking).Select(i => new Thread(() => answers[i] = FrostHolderIdentity.LiveHolders(fresh: true).Contains("holder")) { IsBackground = true }).ToList();
+                lock (gate) // as while another's answer is worked out
                 {
-                    together.SignalAndWait(TimeSpan.FromSeconds(30));
-                    return FrostHolderIdentity.LiveHolders(fresh: true).Contains("holder");
-                }, TaskCreationOptions.LongRunning)));
+                    threads.ForEach(t => t.Start());
+                    bool Waits(Thread t) => (t.ThreadState & ThreadState.WaitSleepJoin) != 0;
+                    for (int i = 0, inARow = 0; i < 3_000 && inARow < 5; i++) { Thread.Sleep(10); inARow = threads.All(Waits) ? inARow + 1 : 0; }
+                    Assert.All(threads, t => Assert.True(Waits(t)));
+                    Assert.Equal(0, counts.Documents(BtcAttestStore.HeldByKey));
+                }
+                threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(60))));
                 Assert.All(answers, Assert.True);
                 Assert.Equal((0, 0), (counts.Documents(BtcAttestStore.Scripts), counts.Documents(BtcAttestStore.Coins)));
-                Assert.InRange(counts.Documents(BtcAttestStore.HeldByKey), keys, 3 * keys); // one that came late may have a third
+                Assert.Equal(keys, counts.Documents(BtcAttestStore.HeldByKey));
+
+                // Whoever asks after that reading for one as of now has another.
+                Assert.Contains("holder", FrostHolderIdentity.LiveHolders(fresh: true));
+                Assert.Equal(2 * keys, counts.Documents(BtcAttestStore.HeldByKey));
             }
             finally { FrostHolderIdentity.ForgetForTests(); }
         }
