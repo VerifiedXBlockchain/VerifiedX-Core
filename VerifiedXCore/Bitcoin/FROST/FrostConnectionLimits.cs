@@ -545,13 +545,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Whether a connection still has the room it was placed in: a caster's or validator's while its address is one, and
-        /// another caller's until its address is either.
+        /// Whether a connection still has the room <see cref="TryAdmit"/> would give it: a caster's while its address is one, a
+        /// validator's while its address is one and no caster's, and another caller's until its address is either.
         /// </summary>
         private bool HasItsRoomLocked(Place place)
         {
             if (place.CasterAddress != null) return _isCaster!(place.CasterAddress);
-            if (place.ValidatorAddress != null) return _validators.Contains(place.ValidatorAddress);
+            if (place.ValidatorAddress != null) return _validators.Contains(place.ValidatorAddress) && _isCaster?.Invoke(place.ValidatorAddress) != true;
             return place.OtherAddress == null || !(_validators.Contains(place.OtherAddress) || _isCaster?.Invoke(place.OtherAddress) == true);
         }
 

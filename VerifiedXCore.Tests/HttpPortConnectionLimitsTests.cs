@@ -318,6 +318,29 @@ namespace VerifiedXCore.Tests
             await StopAsync(host);
         }
 
+        /// <summary>A validator that becomes a caster has a caster's room, not that and a validator's too.</summary>
+        [Fact]
+        public async Task A_validator_that_becomes_a_caster_has_one_room()
+        {
+            var limits = ApiLimits(ValidatorIp);
+            var (host, port) = await StartApiAsync(limits);
+            using var _ = host;
+            var before = await HoldAsync(port, new[] { ValidatorIp }, Api.PerValidator);
+            Eventually(() => limits.Counts().Held == Api.PerValidator, "A validator's room is held.");
+
+            Globals.BlockCasters = new ConcurrentBag<Peers> { Caster(ValidatorIp) };
+            limits.ReadValidators();
+            Assert.Equal(0, limits.Counts().Held);
+            Eventually(() => before.All(Closed), "Those placed as a validator's are closed.");
+
+            var held = await HoldAsync(port, new[] { ValidatorIp }, Api.PerCaster + 5);
+            Eventually(() => held.Count(Closed) == 5, "It has a caster's limit.");
+            Assert.Equal(Api.PerCaster, limits.Counts().Held);
+            limits.ReadValidators();
+            Assert.Equal(Api.PerCaster, limits.Counts().Held);
+            await StopAsync(host);
+        }
+
         /// <summary>A caster's or validator's connection that is turned away is logged, one line a minute at most; another caller's is not.</summary>
         [Fact]
         public void A_casters_connection_turned_away_is_logged_once_a_minute()
