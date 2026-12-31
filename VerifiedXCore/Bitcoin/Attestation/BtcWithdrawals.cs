@@ -1507,13 +1507,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SaveCoinHolders(freed, db);
         }
 
-        private static VaultCoinRow Copy(VaultCoinRow c) => new()
-        {
-            Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
-            IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
-            AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
-        };
+        private static VaultCoinRow Copy(VaultCoinRow c) => c.Copy();
     }
 }
