@@ -23,6 +23,7 @@ namespace VerifiedXCore.Nodes
             {
                 if (message == "blk")
                 {
+                    var arrived = Environment.TickCount64;
                     // Validate payload size before deserialization to prevent memory exhaustion
                     if (string.IsNullOrEmpty(data) || data.Length > MAX_BLOCK_JSON_SIZE)
                     {
@@ -80,7 +81,8 @@ namespace VerifiedXCore.Nodes
                                 if (!BlockcasterNode.StageGossipOrWithdrawPin(nextBlock, ipAddress))
                                     return;
 
-                                await BlockValidatorService.ValidateBlocks();
+                                using (StagedBlockArrival.Count(nextBlock, ipAddress, arrived))
+                                    await BlockValidatorService.ValidateBlocks();
                             }
                         }
                                 
