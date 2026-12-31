@@ -2617,13 +2617,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.RequestHash == exitTxHash)
                 .Where(x => x.IsBridgeExit && x.RequestVfxHeight == exitVfxHeight).ToList();
 
-        // Count the same rows as ExitParts by their request index, without opening the transactions they hold.
-        internal static int ExitPartCount(string hash, long height, int most) =>
-            VerifiedXCore.Data.NodeStateFaultException.OnRead("the parts of a bridge exit", () =>
-                Db.GetCollection(Withdrawals).Query().Where(DbQuery.EQ(nameof(VaultWithdrawalRow.RequestHash), hash))
-                    .Select("{ IsBridgeExit: $.IsBridgeExit, RequestVfxHeight: $.RequestVfxHeight }").ToEnumerable()
-                    .Where(r => r["IsBridgeExit"] == true && r["RequestVfxHeight"] == height).Take(most).Count());
-
         /// <summary>The requests still waiting for a pin that were mined before <paramref name="vfxHeight"/>.</summary>
         /// <summary>The withdrawals requested in one block that are still waiting.</summary>
         public static List<VaultWithdrawalRow> WaitingWithdrawalsRequestedAt(long vfxHeight, LiteDatabase? db = null) =>

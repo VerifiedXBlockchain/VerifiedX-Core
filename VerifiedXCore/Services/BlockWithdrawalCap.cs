@@ -50,10 +50,9 @@ namespace VerifiedXCore.Services
             var count = fromText ?? CountOf(tx);
             if (height < Globals.ExitFeeWorkHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL
                 || BtcWithdrawals.ParseExitControl(tx.Data, height) is not { Action: BtcWithdrawals.RateAction } rate
-                || BtcWithdrawals.LiveExitOf(rate.BurnHash) is not { } exit) return count;
+                || BtcWithdrawals.LiveExitOf(BaseBridgeService.CanonicalBurnId(rate.BurnHash) ?? "") is not { } exit) return count;
 
-            // One more than fits already needs a block to itself. No need to read its remaining parts.
-            var parts = BtcAttestStore.ExitPartCount(exit.ExitTxHash, exit.ExitVfxHeight, MaxWithdrawalsPerBlock / CoinsReadAgainCount + 1);
+            var parts = FixedWithdrawal.PartsToRaise(exit.ExitTxHash, exit.ExitVfxHeight, rate.FeeRate);
             return Math.Max(count, parts * CoinsReadAgainCount);
         }
 
@@ -117,7 +116,13 @@ namespace VerifiedXCore.Services
         public static List<Transaction> Within(List<Transaction> chosen, long height)
         {
             if (!Over(chosen, height)) return chosen;
-            var asking = InTurn(chosen, height).Select(a => (a.Tx, a.Tier, a.Sender, Count: InBlock(a.Tx, height))).ToList();
+            var asking = InTurn(chosen, height).Select(a => (a.Tx, a.Tier, a.Sender, a.Turn, Count: InBlock(a.Tx, height))).ToList();
+            // An exit rate that needs the whole block cannot follow even one priority withdrawal.
+            // Give it the block when its sender draws first, still respecting that sender's nonce order.
+            if (height >= Globals.ExitFeeWorkHeight && asking.MinBy(a => a.Turn, StringComparer.Ordinal) is
+                { Count: >= MaxWithdrawalsPerBlock, Tx.TransactionType: TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL } first)
+                return WithoutTheRest(chosen, new HashSet<Transaction>(ReferenceEqualityComparer.Instance) { first.Tx });
+
             var taken = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
             var cut = new HashSet<string>(StringComparer.Ordinal);
             var room = MaxWithdrawalsPerBlock;
@@ -181,7 +186,7 @@ namespace VerifiedXCore.Services
         /// In a tier one of every sender's after the other. A sender's keep their nonce order, so nothing taken is left out for an
         /// earlier one that was not. No Data is read.
         /// </summary>
-        private static List<(Transaction Tx, int Tier, string Sender)> InTurn(List<Transaction> transactions, long height)
+        private static List<(Transaction Tx, int Tier, string Sender, string Turn)> InTurn(List<Transaction> transactions, long height)
         {
             var asking = transactions.Where(t => LeastOf(t) > 0).Select(t => (Tx: t, Sender: LedgerIntegrityRules.ProposalCutSender(t))).ToList();
             var (lastExit, lastInLane) = LastInLane(transactions, asking.Select(a => a.Sender).OfType<string>().ToHashSet(StringComparer.Ordinal));
@@ -197,7 +202,7 @@ namespace VerifiedXCore.Services
                     : lastExit.TryGetValue(from, out var exit) && tx.Nonce <= exit ? 0 : lastInLane.TryGetValue(from, out var last) && tx.Nonce <= last ? 1 : 2;
                 inTurn.Add((tx, tier, sender, round, turn));
             }
-            return inTurn.OrderBy(a => a.Tier).ThenBy(a => a.Round).ThenBy(a => a.Turn, StringComparer.Ordinal).Select(a => (a.Tx, a.Tier, a.Sender)).ToList();
+            return inTurn.OrderBy(a => a.Tier).ThenBy(a => a.Round).ThenBy(a => a.Turn, StringComparer.Ordinal).Select(a => (a.Tx, a.Tier, a.Sender, a.Turn)).ToList();
         }
 
         /// <summary>

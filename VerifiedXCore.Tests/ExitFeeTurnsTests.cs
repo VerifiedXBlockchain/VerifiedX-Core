@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
@@ -12,6 +13,112 @@ namespace VerifiedXCore.Tests
 {
     public partial class BtcAttest12_BridgeExitTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheExitPositionHasOneCountAndOneControl(bool active)
+        {
+            var prior = (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight);
+            try
+            {
+                var (a, first, _) = await AHoldersBurn();
+                var b = await CreateVault(Tip + 1);
+                await Deposit(b.Script, 1_000_000);
+                var second = await Lock(b.Uid, 0.004M);
+                var hash = NewBurn();
+                var burn = hash + ":7";
+                AttestHoldersBurn(burn, 800_000);
+                Globals.CoinsInValueOrderHeight = 0;
+                Globals.ExitFeeWorkHeight = active ? 0 : long.MaxValue;
+                await Mine(HoldersExit(burn, (first, a, 0.004M), (second, b.Uid, 0.004M)));
+                Assert.Equal(2, BtcAttestStore.ExitParts(Record(burn).ExitTxHash, Record(burn).ExitVfxHeight).Count);
+                var plain = Control(burn, BtcWithdrawals.RateAction, 11);
+                var data = Newtonsoft.Json.Linq.JObject.Parse(Control(burn, BtcWithdrawals.RateAction, 12).Data!);
+                data["BurnHash"] = hash + ":07";
+                var other = BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, data.ToString(Newtonsoft.Json.Formatting.None));
+                var rest = Enumerable.Range(0, 981).Select(i => new Transaction { Hash = $"cancel{i}", TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_CANCEL });
+                Assert.Equal(active, BlockWithdrawalCap.Over(rest.Prepend(plain), Tip + 1));
+                var exit = HoldersExit(burn, (first, a, 0.004M), (second, b.Uid, 0.004M));
+                foreach (var pair in new[] { (plain, other), (other, plain), (exit, other), (other, exit) })
+                {
+                    var state = new BtcAttestBlockRules.State();
+                    Assert.True(BtcAttestBlockRules.TryRegister(pair.Item1, state).Ok);
+                    Assert.Equal(!active, BtcAttestBlockRules.TryRegister(pair.Item2, state).Ok);
+                }
+                Assert.Equal(active, BlockWithdrawalCap.Over(rest.Prepend(other), Tip + 1));
+            }
+            finally { (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight) = prior; }
+        }
+
+        private static VaultWithdrawalRow AnotherPart(VaultWithdrawalRow like, int i) => new()
+        {
+            Ref = $"part-{i}", RequestHash = like.RequestHash, RequestVfxHeight = like.RequestVfxHeight,
+            SmartContractUID = $"other-{i}", IsBridgeExit = true, State = VaultWithdrawalState.Pinned,
+            AmountSats = like.AmountSats, DestinationScriptHex = like.DestinationScriptHex,
+            Pins = new() { new VaultPin { FeeRate = 50, Txid = $"{i:x64}", Inputs = new() { $"{i:x64}:0" } } },
+        };
+
+        [Fact]
+        public async Task OnlyPartsThatCanBeRaisedCountTowardTheRateRequest()
+        {
+            var prior = (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight);
+            try
+            {
+                var (a, first, burn) = await AHoldersBurn();
+                Globals.CoinsInValueOrderHeight = Globals.ExitFeeWorkHeight = 0;
+                await Mine(HoldersExit(burn, (first, a, 0.004M)));
+                var like = Part(burn, a);
+                var ask = Control(burn, BtcWithdrawals.RateAction, 50);
+                var rest = Enumerable.Range(0, 990).Select(i => new Transaction { Hash = $"cancel{i}", TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_CANCEL });
+                for (var i = 2; i <= 7; ++i)
+                {
+                    var row = AnotherPart(like, i);
+                    if (i == 2) { row.State = VaultWithdrawalState.Waiting; row.Pins.Clear(); }
+                    if (i == 3) row.State = VaultWithdrawalState.Settled;
+                    if (i == 4) { row.Pins[0].FeeRate = 10; row.Pins[0].Dead = true; }
+                    if (i == 5) row.Pins = Enumerable.Range(1, BtcWithdrawals.MaxPins).Select(j => new VaultPin { Txid = $"{100+j:x64}", FeeRate = 10 }).ToList();
+                    if (i == 6) row.FeeRate = row.Pins[0].FeeRate = 50;
+                    if (i == 7) row.Pins[0].FeeRate = 49;
+                    BtcAttestStore.SaveWithdrawal(row);
+                    Assert.Equal(i == 7, BlockWithdrawalCap.Over(rest.Prepend(ask), Tip + 1));
+                }
+            }
+            finally { (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight) = prior; }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWholeBlockRateGetsATurnBesidePriorityWithdrawals(bool exit)
+        {
+            var prior = (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight);
+            try
+            {
+                var (a, first, burn) = await AHoldersBurn();
+                Globals.CoinsInValueOrderHeight = Globals.ExitFeeWorkHeight = 0;
+                await Mine(HoldersExit(burn, (first, a, 0.004M)));
+                var like = Part(burn, a);
+                for (var i = 2; i <= 100; i++) BtcAttestStore.SaveWithdrawal(AnotherPart(like, i));
+                var ask = Control(burn, BtcWithdrawals.RateAction, 60);
+                var beside = new Transaction { Hash = "other", FromAddress = "caster", Nonce = 1, Data = "{}",
+                    TransactionType = exit ? TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC : TransactionType.VBTC_V2_WITHDRAWAL_CANCEL };
+                var pool = new List<Transaction> { beside, ask };
+                if (!exit) pool.Add(new Transaction { Hash = "heartbeat", FromAddress = "caster", Nonce = 2, TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT });
+                int rates = 0;
+                for (var h = Tip + 1; h <= Tip + 64; ++h)
+                {
+                    var proposal = BlockWithdrawalCap.WithinPool(pool, h);
+                    var block = LedgerIntegrityRules.WithinTransactionCap(proposal, 1, h);
+                    Assert.False(BlockWithdrawalCap.Over(block, h));
+                    Assert.NotEqual(block.Contains(ask), block.Contains(beside));
+                    if (block.Contains(ask)) { rates++; Assert.Single(block); }
+                    if (rates > 0 && rates < h - Tip) return;
+                }
+                Assert.InRange(rates, 1, 63);
+            }
+            finally { (Globals.ExitHolderControlHeight, Globals.CoinsInValueOrderHeight, Globals.ExitFeeWorkHeight) = prior; }
+        }
+
         [Fact]
         public async Task ARequestForAHigherRateCountsEachExitPart()
         {
@@ -51,12 +158,7 @@ namespace VerifiedXCore.Tests
                 var parts = Part(burn, a);
                 for (var i = 3; i <= 101; i++)
                 {
-                    var row = new VaultWithdrawalRow
-                    {
-                        Ref = $"part-{i}", RequestHash = parts.RequestHash, RequestVfxHeight = parts.RequestVfxHeight,
-                        SmartContractUID = $"other-{i}", IsBridgeExit = true, State = VaultWithdrawalState.Waiting,
-                    };
-                    BtcAttestStore.SaveWithdrawal(row);
+                    BtcAttestStore.SaveWithdrawal(AnotherPart(parts, i));
                     if (i < 100) continue;
                     var height = Tip + 1;
                     Assert.False(BlockWithdrawalCap.Over(new[] { next }, height));
@@ -78,6 +180,69 @@ namespace VerifiedXCore.Tests
 
     public partial class BtcAttest19_EscapeTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWaitingRequestKeepsItsTurnUntilTheThirdBlockOfTheRaiseRound(bool active)
+        {
+            using var heights = new FixedRowHeights();
+            var prior = (Globals.ExitFeeWorkHeight, Globals.ExitPartTakeoverHeight);
+            try
+            {
+                (Globals.ExitFeeWorkHeight, Globals.ExitPartTakeoverHeight) = (active ? 0 : long.MaxValue, 0);
+                BtcAttestRules.StuckPinBlocksOverride = 300;
+                await Start();
+                var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+                await Deposit(vault.Script, 1_000_000);
+                var other = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                await Apply(1_000);
+                var coin = BtcAttestStore.FreeCoinsOf(vault.Uid).Single();
+                const long fixedAt = 1_111; // due at 1,411; the next 30th block is 1,440
+                (coin.Status, coin.FreeOf, coin.PinnedToRef) = (VaultCoinStatus.Pinned, null, $"part|{vault.Uid}");
+                BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).Update(coin);
+                BtcAttestStore.RebuildKeyCoins();
+                BtcAttestStore.RebuildHeldByKey();
+                BtcAttestStore.NoteWritten();
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = $"part|{vault.Uid}", RequestHash = "part", SmartContractUID = vault.Uid, AmountSats = 900_000, FeeRate = 10, RequestVfxHeight = 1, IsBridgeExit = true, State = VaultWithdrawalState.Pinned,
+                    DestinationScriptHex = ScriptOf(BtcDest).ToHex(), Requester = Minter.Address,
+                    Pins = new() { new VaultPin { Txid = new string('b', 64), Inputs = new() { coin.Outpoint }, FeeRate = 10, FeeSats = 1540, DestinationSats = 898_460, ChangeSats = 100_000, PinnedAtVfxHeight = fixedAt } },
+                });
+                // Fill the first two blocks of the round with earlier parts.
+                for (var i = 0; i < 90; i++)
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = $"before{i}|{other}", RequestHash = $"before{i}", SmartContractUID = other,
+                        AmountSats = 100_000_000, FeeRate = 10, RequestVfxHeight = 1, IsBridgeExit = true, State = VaultWithdrawalState.Pinned,
+                        DestinationScriptHex = ScriptOf(BtcDest).ToHex(), Requester = Minter.Address,
+                        Pins = new() { new VaultPin { Txid = $"{i:x64}", FeeRate = 10, PinnedAtVfxHeight = fixedAt - 1,
+                            Inputs = Enumerable.Range(0, 50).Select(j => $"{i*50+j:x64}:1").ToList() } },
+                    });
+                var kept = Request(vault.Uid, 0.0005M, feeRate: 30);
+                await Apply(1_060, kept);
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(kept, vault.Uid).State);
+                for (long h = 1_410; h < 1_440; h++) await Apply(h);
+                await Apply(1_440);
+                int Pins() => BtcAttestStore.Withdrawal($"part|{vault.Uid}")!.Pins.Count;
+                Assert.Equal(active ? 1 : 2, Pins());
+                await Apply(1_441);
+                Assert.Equal(active ? 1 : 2, Pins());
+                if (active)
+                {
+                    var part = BtcAttestStore.Withdrawal($"part|{vault.Uid}")!;
+                    long WaitedFor() => BtcWithdrawals.LowestRateWaitedFor(vault.Uid, new[] { FixedWithdrawal.Of(part) }, 1_442);
+                    Assert.Equal(10, WaitedFor());
+                    part.Pins = Enumerable.Repeat(part.Pins.Single(), BtcWithdrawals.MaxPins).ToList();
+                    Assert.Equal(long.MaxValue, WaitedFor());
+                }
+                await Apply(1_442);
+                Assert.Equal(2, Pins());
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(kept, vault.Uid).State);
+            }
+            finally { (Globals.ExitFeeWorkHeight, Globals.ExitPartTakeoverHeight) = prior; BtcAttestRules.StuckPinBlocksOverride = null; }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

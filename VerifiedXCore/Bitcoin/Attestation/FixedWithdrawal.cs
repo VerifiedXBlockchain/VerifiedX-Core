@@ -211,6 +211,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 vault => !string.IsNullOrEmpty(vault) && collation.Compare(vault, scUID) == 0);
         }
 
+        // As in RaiseExitTo, only pinned parts with a lower rate and room for another payment
+        // try their coins. Read them by the exit transaction, with the same fallback as OfVault.
+        internal static int PartsToRaise(string hash, long height, long rate) =>
+            NodeStateFaultException.OnRead("the parts of a bridge exit", () =>
+            {
+                var exit = BsonExpression.Create("RequestHash = @0 AND RequestVfxHeight = @1", hash, height);
+                return Read(BtcAttestStore.Db, new[] { exit }, _ => true)
+                    .Count(r => r.IsBridgeExit && BtcWithdrawals.HasRoomForPayment(r.Says) && r.Pays < rate);
+            });
+
         /// <summary>One of them by its reference, read as <see cref="OfVault"/> reads it; null when it is not fixed on coins.</summary>
         internal static FixedWithdrawal? InShortOf(string reference, LiteDatabase db) =>
             Read(db, new[] { DbQuery.EQ("_id", reference) }, _ => true).SingleOrDefault(r => r.Ref == reference);
