@@ -4315,9 +4315,10 @@ namespace VerifiedXCore.Bitcoin.FROST
                     string.Equals(e.BtcTxId, (requestedTxId ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
 
                 // A vault the chain watches: which transactions may be signed for a withdrawal is fixed in state
-                // (FrostSigningAuthorization has just checked this one against it). They all spend the same coins, so
-                // at most one confirms; a replacement at a higher fee is one of them and must be signable. That holds for
-                // the transactions state knows. One this validator signed that state does not hold for the payment was
+                // (FrostSigningAuthorization has just checked this one against it). Those that spend a common coin cannot both
+                // confirm; a replacement at a higher fee is one of them and must be signable. Nor can one confirm that state knows to have
+                // lost a coin. But one on other coins may: a payment signed for an equal withdrawal settled this one, and Bitcoin
+                // then dropped both. One this validator signed that state does not hold for the payment was
                 // signed on a chain this node has left: a rewind took the request with its fixed transaction, and the
                 // request was mined again and fixed on what coins were free then. Unless the two spend a common coin, both
                 // could confirm, so that one is judged as on a vault the chain does not watch: no second transaction while
@@ -4328,7 +4329,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     if (SignedRequestCarry.OwedAnothersPayment(scUID, requestedTxId) is { } owedAlready)
                         return (false, $"Transaction {owedAlready}, which this validator signed for an equal payment of this vault that another transaction settled, can still confirm or has, and pays this one then; refusing to sign another");
-                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId);
+                    var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId)
+                        .Where(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CanNeverConfirm).ToList();
                     var requestedCoins = (requestedOutpoints ?? Enumerable.Empty<string>()).Select(o => (o ?? "").Trim().ToLowerInvariant()).Where(o => o.Length > 0).ToHashSet(StringComparer.Ordinal);
                     records = records.Where(e => !IsRequested(e)
                         && !fixedInState.Contains(e.BtcTxId, StringComparer.OrdinalIgnoreCase)

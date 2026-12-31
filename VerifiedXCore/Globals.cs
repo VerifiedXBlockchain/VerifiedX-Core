@@ -1639,9 +1639,10 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height the transactions of a withdrawal or exit part are not taken to spend the same coins: one settled by an equal one's
         /// payment has its own on others, and both can confirm. An equal one's payment that confirms again after the row's own, once
-        /// Bitcoin dropped both, is kept for whom it is owed to (BtcWithdrawals.ShownWithoutAHolder), not recorded as paid for nothing. And a
-        /// withdrawal that waits for the change of a transaction Bitcoin dropped is closed and refunded when another transaction has spent
-        /// a coin that one needs, whenever that is (BtcWithdrawals.CloseWhatWaitsForLostCoins), not when its withdrawal is settled by another.
+        /// Bitcoin dropped both, is kept for whom it is owed to (BtcWithdrawals.ShownWithoutAHolder), not recorded as paid for nothing; one
+        /// claimed before is free again when another settled its claimant meanwhile (BtcWithdrawals.AttributeSpend), and none settles two. And a
+        /// withdrawal that waits for a coin whose transaction Bitcoin dropped is closed and refunded, or held for its booking, when another
+        /// has spent a coin that one needs, whenever that is (BtcWithdrawals.CloseWhatWaitsForLostCoins), not when its withdrawal is settled by another.
         /// The first holds from SignedPaymentSettlesHeight on, if that is later. A node without the rule keeps other rows and refunds from the
         /// first such payment on: every node needs it before the height.
         /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.

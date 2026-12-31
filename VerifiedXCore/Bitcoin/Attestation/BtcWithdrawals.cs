@@ -598,6 +598,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     WriteNewPayments();
                     if (row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned or VaultWithdrawalState.Held)
                     {
+                        // One transaction pays one: two can have it, once by what it pays and once as whom it was signed for.
+                        if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight && PaidAlready(coin.SmartContractUID, spend.Txid, db)) continue;
                         ErrorLogUtility.LogError($"Withdrawal {row.Ref} on {row.SmartContractUID} is paid by its earlier transaction {spend.Txid}, voided before by a spend Bitcoin no longer contains; its other transactions are given up.",
                             "BtcWithdrawals.ShownWithoutAHolder()");
                         // Held by its payment's coins as a settlement through them is, so that a rewind dropping this

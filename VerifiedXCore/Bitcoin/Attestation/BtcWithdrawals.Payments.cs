@@ -1255,6 +1255,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 WriteNewPayments();
                 var wasSeenAt = kept.SeenAtVfxHeight;
                 kept.Dropped = false;
+                // What had claimed it was settled by another payment since, or this one would have settled that again: it is free for whom it was signed for.
+                if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight) kept.ClaimedByRef = null;
                 kept.BitcoinHeight = spend.BitcoinHeight;
                 kept.SeenAtVfxHeight = vfxHeight;
                 kept.ReportHash = report?.Hash;

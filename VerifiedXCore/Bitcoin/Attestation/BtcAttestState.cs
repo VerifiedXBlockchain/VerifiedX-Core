@@ -2326,6 +2326,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return found;
         }
 
+        /// <summary>
+        /// The coins a Bitcoin transaction spends, of whichever vault: as a withdrawal, exit part or sweep there has it, or as it was kept with none that did.
+        /// None for a transaction of nobody's vault.
+        /// </summary>
+        internal static List<string> InputsOf(string txid, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var rows = d.GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.AnyEQ(PinTxidIndexExpression, txid)).ToList();
+            var kept = d.GetCollection<VaultPaymentRow>(Payments).Find(DbQuery.StartsWith("_id", VaultPaymentRow.IdOf(txid, ""))).ToList();
+            Interlocked.Add(ref _withdrawalReads, rows.Count);
+            Interlocked.Add(ref _paymentReads, kept.Count);
+            return rows.SelectMany(r => r.Pins).Where(p => p.Txid == txid).SelectMany(p => p.Inputs)
+                .Concat(kept.Where(p => p.Txid == txid).SelectMany(p => p.Inputs)).Distinct(StringComparer.Ordinal).ToList();
+        }
+
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.State == state).ToList();
 
