@@ -17,6 +17,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             KeptPaymentsCache.ForgetAll();
             KeptFixedRows.Forget();
             BtcAttestStore.ForgetKeptCountsForTests();
+            VaultFigureReads.ForgetJudgedForTests();
             lock (_markedKeys) _markedKeys.Clear();
             BtcAttestStore.NoteScriptsWritten(); // every vault's key versions, and what is kept under the store's (AllKeysVersion)
             GiveBackLocks.Forget();
