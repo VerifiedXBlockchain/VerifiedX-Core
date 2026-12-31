@@ -227,20 +227,20 @@ namespace VerifiedXCore.Tests
             await WithTheNextBlocksRules(async () =>
             {
                 var (good, agreed) = BlockAndCopy("certificate"); // one this node cannot read as certified, where the other is
+                var sent = Task.CompletedTask;
                 await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
-                Task sent;
                 try
                 {
                     BlockStaging.StageAgreed(agreed, Peer);
-                    if (route == "download")
-                    {
-                        Assert.False(BlockStaging.Stage(Relayed(good), NextPeer));
-                        sent = Task.CompletedTask;
-                    }
-                    else await (sent = Send(route, good, NextPeer)); // turned away: it waits for nothing
+                    if (route == "download") Assert.False(BlockStaging.Stage(Relayed(good), NextPeer));
+                    else await (sent = Send(route, good, NextPeer)).WaitAsync(TimeSpan.FromSeconds(20)); // turned away: it does not wait for the lock
                     Assert.Same(agreed, Waiting(good.Height));
                 }
-                finally { BlockValidatorService.ValidateBlocksSemaphore.Release(); }
+                finally
+                {
+                    BlockValidatorService.ValidateBlocksSemaphore.Release();
+                    await sent.WaitAsync(TimeSpan.FromSeconds(20)); // one that did wait for it ends here, with the test
+                }
                 Assert.Same(agreed, Waiting(good.Height));
             });
         }
