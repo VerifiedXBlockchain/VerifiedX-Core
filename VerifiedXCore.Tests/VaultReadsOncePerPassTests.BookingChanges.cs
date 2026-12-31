@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -40,6 +41,71 @@ namespace VerifiedXCore.Tests
             var seen = BtcWithdrawals.HeldMatch.OutputsCheckedForTests - start;
             // Each output at a was tried once. Each payment at b was tried only when its turn came.
             Assert.Equal(groups * outputs + 2 * claims.Count, seen);
+        }
+
+        // A claim can give a payment an earlier row. Closing a hold can move it to
+        // a later one. All the following payments can change places in either case.
+        [Theory]
+        [InlineData(100)]
+        [InlineData(0)]
+        [InlineData(50)]
+        public async Task PaymentsThatChangePlaces_CheckTheirAmountsOnce(int claims)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "vault";
+            const long height = 1_000;
+            const int bookings = 100, groups = 20, outputs = 500;
+            var address = BookingAddress(1);
+            using var write = StateWriteContext.WritingAt(height);
+            var held = Enumerable.Range(0, bookings + groups).Select(n => HeldForBooking(vault, $"{n:D3}", address, 20_000)).ToArray();
+            foreach (var row in held) BtcAttestStore.SaveWithdrawal(row);
+            var earlier = Enumerable.Range(0, claims).Select(n => BookingPayment(vault, n, 1, height, (address, 19_000))).ToArray();
+            foreach (var payment in earlier) BtcAttestStore.SavePayment(payment);
+            for (var n = 0; n < groups; n++)
+                BtcAttestStore.SavePayment(BookingPayment(vault, 1_000 + n, 2, height,
+                    Enumerable.Range(0, outputs).Select(i => (address, i == n ? 19_000L : 30_000L - i)).ToArray()));
+
+            using var operation = VaultFigureReads.Open();
+            var start = BtcWithdrawals.HeldMatch.OutputsCheckedForTests;
+            var sorted = BtcWithdrawals.HeldMatch.OutputsSortedForTests;
+            var probes = BtcWithdrawals.HeldMatch.OutputIndexStepsForTests;
+            var claimed = 0;
+            var closed = 0;
+            var assigned = new List<string>();
+            BtcWithdrawals.BookingChosenForTests = (reference, txid) => assigned.Add(reference);
+            try
+            {
+                for (var n = 0; ; n++)
+                {
+                    assigned.Clear();
+                    var read = BtcWithdrawals.FullAwaited(vault, height, null);
+                    var count = claims - claimed + groups;
+                    Assert.Equal(held.Skip(closed).Take(count).Select(row => row.Ref), assigned);
+                    Assert.Equal(count, read.Work);
+                    if (n == bookings) break;
+                    if (claimed < claims && (claims == bookings || n % 2 == 0))
+                    {
+                        var payment = earlier[claimed++];
+                        payment.ClaimedByRef = "paid";
+                        BtcAttestStore.SavePayment(payment);
+                    }
+                    else
+                    {
+                        var row = held[closed++];
+                        row.State = VaultWithdrawalState.Settled;
+                        BtcAttestStore.SaveWithdrawal(row);
+                    }
+                }
+            }
+            finally { BtcWithdrawals.BookingChosenForTests = null; }
+            var checks = BtcWithdrawals.HeldMatch.OutputsCheckedForTests - start;
+            sorted = BtcWithdrawals.HeldMatch.OutputsSortedForTests - sorted;
+            probes = BtcWithdrawals.HeldMatch.OutputIndexStepsForTests - probes;
+            Console.WriteLine($"Claims {claims}, output checks {checks}, sorted once {sorted}, binary search comparisons {probes}");
+            Assert.InRange(checks, groups * outputs, 2 * groups * outputs);
+            Assert.InRange(sorted, 0, groups * outputs);
+            Assert.InRange(probes, 0, 9 * groups * bookings);
         }
 
         // A payment can win at one address and so leave a row for another payment at a
@@ -97,6 +163,61 @@ namespace VerifiedXCore.Tests
                 row.State = VaultWithdrawalState.Settled;
                 BtcAttestStore.SaveWithdrawal(row);
             }
+        }
+
+        [Theory]
+        [InlineData(41, true)]
+        [InlineData(43, false)]
+        [InlineData(47, false)]
+        public async Task TakingWinnersAndClosingHolds_StillChargesTheSameAtEveryCut(int seed, bool equal)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "vault";
+            const long height = 1_000;
+            var draw = new Random(seed);
+            var addresses = Enumerable.Range(1, 3).Select(BookingAddress).ToArray();
+            using var write = StateWriteContext.WritingAt(height);
+            long Amount() => equal ? 20_000 : 20_000 + draw.Next(5) * 2_000;
+            var held = Enumerable.Range(0, 72).Select(n => HeldForBooking(vault, $"{n:D3}", addresses[n % 3], Amount())).ToList();
+            foreach (var row in held)
+            {
+                row.MinPayoutShareSats = draw.Next(3) == 0 ? row.AmountSats - 1_000 : 0;
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+            var payments = Enumerable.Range(0, 48).Select(n => BookingPayment(vault, n, draw.Next(6), height,
+                Enumerable.Range(0, 30).Select(i => (addresses[(i + n) % 3], Amount() - 1_000)).ToArray())).ToDictionary(p => p.Txid);
+            foreach (var payment in payments.Values) BtcAttestStore.SavePayment(payment);
+
+            using var operation = VaultFigureReads.Open();
+            int claimed = 0, closed = 0;
+            for (var turn = 0; turn < 60; turn++)
+            {
+                var winners = new List<string>();
+                var plain = MatchedPlainly(vault, height, winners: winners);
+                var expected = $"{plain.Work} {plain.Steps} {plain.Assigned}";
+                Assert.Equal(expected, Matched(vault, height));
+                var limit = draw.Next(1 + (int)plain.Work);
+                var partial = MatchedPlainly(vault, height, limit);
+                Assert.Equal($"{partial.Work} {partial.Steps} {partial.Assigned}", Matched(vault, height, limit));
+                if (turn % 2 == 0) Assert.Equal(expected, Matched(vault, height));
+                if (turn % 3 == 1)
+                {
+                    var at = (closed++ % 3) switch { 0 => 0, 1 => held.Count / 2, _ => held.Count - 1 };
+                    var row = held[at];
+                    held.RemoveAt(at);
+                    row.State = VaultWithdrawalState.Settled;
+                    BtcAttestStore.SaveWithdrawal(row);
+                }
+                else
+                {
+                    var payment = payments[winners[draw.Next(winners.Count)]];
+                    payment.ClaimedByRef = "paid";
+                    BtcAttestStore.SavePayment(payment);
+                    claimed++;
+                }
+            }
+            Assert.Equal((40, 20), (claimed, closed));
         }
     }
 }

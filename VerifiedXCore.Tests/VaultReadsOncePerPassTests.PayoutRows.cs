@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
         /// The search for what each kept payment pays, written out plainly: the first at an address walks its rows, and so does each while no
         /// more than four are left; from then on every amount is one step. A report is charged for these steps, so every node must count the same.
         /// </summary>
-        private static (string Assigned, long Work, long Steps, int ByAmount) MatchedPlainly(string uid, long height)
+        private static (string Assigned, long Work, long Steps, int ByAmount) MatchedPlainly(string uid, long height, long limit = long.MaxValue, List<string>? winners = null)
         {
             var own = BtcAttestStore.ScriptRowsForVault(uid).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var held = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal)
@@ -90,27 +90,30 @@ namespace VerifiedXCore.Tests
                     var tried = found < 0 ? before.Count : found + 1;
                     if (!byAmount.ContainsKey(script) && walked.Contains(script) && left.Count > 4) byAmount[script] = left[0].Ref;
                     walked.Add(script);
-                    if (!byAmount.ContainsKey(script)) steps += tried;
+                    if (!byAmount.ContainsKey(script)) steps += Math.Min(tried, limit - work);
                     else if (payment.InputSats >= payment.Outputs.Sum(o => o.Sats) && !(own.Contains(script) && height >= Globals.WithdrawalOwnScriptAttributionHeight))
                         steps += paid.Count(o => string.Equals(o.ScriptHex, script, StringComparison.OrdinalIgnoreCase));
+                    if (tried > limit - work) return (string.Join(",", assigned), limit + 1, steps, byAmount.Count);
                     work += tried;
                     if (found >= 0) chosen = (before[found].Ref, script);
                 }
                 if (chosen is not { } taken) continue;
                 held[taken.Script].RemoveAll(r => r.Ref == taken.Ref);
+                winners?.Add(payment.Txid);
                 assigned.Add($"{payment.Txid[^4..]}={taken.Ref}");
             }
             return (string.Join(",", assigned), work, steps, byAmount.Count);
         }
 
-        private static string Matched(string uid, long height)
+        private static string Matched(string uid, long height, long limit = long.MaxValue)
         {
             var assigned = new List<string>();
             BtcWithdrawals.BookingChosenForTests = (reference, txid) => assigned.Add($"{txid[^4..]}={reference}");
             try
             {
                 var read = new BtcWithdrawals.AwaitedRead(height, null);
-                Assert.True(read.Read(uid, null, long.MaxValue, long.MaxValue, long.MaxValue));
+                var complete = read.Read(uid, null, long.MaxValue, long.MaxValue, limit);
+                Assert.Equal(read.Work <= limit, complete);
                 return $"{read.Work} {read.AssignmentSteps} {string.Join(",", assigned)}";
             }
             finally { BtcWithdrawals.BookingChosenForTests = null; }

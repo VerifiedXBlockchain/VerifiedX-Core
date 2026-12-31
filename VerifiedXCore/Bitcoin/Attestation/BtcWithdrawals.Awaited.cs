@@ -73,13 +73,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (rows.Remaining == 0) continue;
                         var room = RowsLeft(rows.Remaining, allowance, work);
                         var (reference, tried) = PaymentIndexOffForTests ? rows.FirstByTryingEach(match, i, chosen, room, ref AssignmentSteps)
-                            : rows.First(offer, chosen, room, ref AssignmentSteps);
+                            : rows.First(i, offer, chosen, room, ref AssignmentSteps);
                         Work += Math.Min(tried, room + 1L);
                         if (tried > room) return false;
                         if (reference != null) (chosen, source) = (reference, rows);
                     }
                     if (chosen == null) continue;
-                    source!.Take(chosen);
+                    source!.Take(i, chosen);
                     var txid = match.Set.Payments[match.Order[i]].Txid;
                     assigned?.Invoke(match.Order[i], chosen);
                     BookingChosenForTests?.Invoke(chosen, txid);
