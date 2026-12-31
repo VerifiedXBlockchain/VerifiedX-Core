@@ -567,7 +567,7 @@ namespace VerifiedXCore.Tests
             {
                 if (path == "Health") return seat == 8 ? JsonConvert.SerializeObject(new { next.Height, TipHash = next.Hash, Casting = false }) : JsonConvert.SerializeObject(new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 });
                 if (path == "GetBlock/701") return JsonConvert.SerializeObject(theirs);
-                if (path != "GetBlock/702") return "0";
+                if (path != "GetBlock/702" || unreadable) return "0"; // nor when it is asked again
                 var stored = BlockchainData.GetBlocks().FindOne(x => x.Height == 701);
                 if (stored.Hash != theirs.Hash) return JsonConvert.SerializeObject(next);
                 (stored.Hash, unreadable) = ("", true);                                                 // asked once more when this node has the first of them
@@ -698,8 +698,12 @@ namespace VerifiedXCore.Tests
                     return "0";
                 });
             }
-            Assert.Equal(2, asked.Count);
-            Assert.Equal(2, asked.Distinct().Count());
+            // Each search retries its peer once before the next search moves on.
+            var peers = asked.ToArray();
+            Assert.Equal(4, peers.Length);
+            Assert.Equal(peers[0], peers[1]);
+            Assert.NotEqual(peers[1], peers[2]);
+            Assert.Equal(peers[2], peers[3]);
         }
 
         /// <summary>
