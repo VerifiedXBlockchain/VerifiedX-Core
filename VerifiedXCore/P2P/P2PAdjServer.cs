@@ -273,7 +273,7 @@ namespace VerifiedXCore.P2P
                                 if (!isTxStale)
                                 {
                                     var mempool = TransactionData.GetPool();
-                                    if (mempool.Count() != 0)
+                                    if (TransactionData.PoolHasMoreThan(mempool, 0))
                                     {
                                         var txFound = mempool.FindOne(x => x.Hash == transaction.Hash);
                                         if (txFound == null)

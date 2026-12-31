@@ -824,6 +824,11 @@ namespace VerifiedXCore.Data
             
         }
 
+        /// <summary>Only the row just past the threshold matters. Skip that many primary keys and ask for one
+        /// id, so neither the rest of the index nor any transaction text needs to be read.</summary>
+        internal static bool PoolHasMoreThan(LiteDB.ILiteCollection<Transaction> pool, int count) =>
+            pool.Query().Select("{ _id }").Offset(count).Limit(1).ToList().Count != 0;
+
         public static async Task ClearMempool()
         {
             var pool = GetPool();
@@ -833,7 +838,7 @@ namespace VerifiedXCore.Data
         public static void PrintMemPool()
         {
             var pool = GetPool();
-            if(pool.Count() != 0)
+            if (PoolHasMoreThan(pool, 0))
             {
                 var txs = pool.FindAll().ToList();
                 foreach(var tx in txs)
@@ -2867,8 +2872,9 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 using var turn = await P2P.PeerTransactionTurns.TakeAsync(); // for each time it is judged
+                // A peer can leave while another copy is admitted. Report the row already there even then.
+                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
                 if (turn.SenderLeft) return new(true, true, false, "Its sender left while it waited for a turn.");
-                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, ""); // from another peer meanwhile
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
                 if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
                 {
