@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -36,6 +37,9 @@ namespace VerifiedXCore.Tests
         private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
         private readonly bool _priorEncrypted = Globals.IsWalletEncrypted;
         private readonly SecureString _priorPassword = Globals.EncryptPassword;
+        private readonly Block _priorTip = Globals.LastBlock;
+        private readonly ConcurrentDictionary<string, Peers>? _priorBanned = Globals.BannedIPs;
+        private readonly long _priorSignedStart = Globals.CeremonyStartSignedHeight;
         private readonly long _now = TimeUtil.GetTime();
         private readonly Account _me;
         private readonly EllipticCurve.PrivateKey _leader = new("secp256k1");
@@ -47,6 +51,10 @@ namespace VerifiedXCore.Tests
             _tempRoot = Path.Combine(Path.GetTempPath(), $"dkganswergate_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
             Directory.CreateDirectory(_tempRoot);
             Globals.CustomPath = _tempRoot;
+            // The result is asked for unsigned here, as below the signed-start height, by addresses nobody has banned.
+            Globals.LastBlock = new Block { Height = -1 };
+            Globals.BannedIPs = new ConcurrentDictionary<string, Peers>();
+            Globals.CeremonyStartSignedHeight = long.MaxValue;
             DbContext.Initialize();
             Globals.IsWalletEncrypted = false;
             Globals.EncryptPassword = new SecureString();
@@ -67,6 +75,9 @@ namespace VerifiedXCore.Tests
             Globals.IsWalletEncrypted = _priorEncrypted;
             Globals.EncryptPassword = _priorPassword;
             Globals.CustomPath = _priorCustomPath;
+            Globals.LastBlock = _priorTip;
+            Globals.BannedIPs = _priorBanned!;
+            Globals.CeremonyStartSignedHeight = _priorSignedStart;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
