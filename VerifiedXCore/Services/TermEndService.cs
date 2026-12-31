@@ -25,7 +25,7 @@ namespace VerifiedXCore.Services
     public static class TermEndService
     {
         private const int TickMs = 5_000;
-        private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(4);
+        internal static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(4);
         /// <summary>The most bytes of an order: a signature for every seat a list may name.</summary>
         internal const int MaxOrderBytes = 1024 * 1024;
         /// <summary>The most bytes of a height.</summary>
@@ -44,7 +44,7 @@ namespace VerifiedXCore.Services
         private const long CollectAgainSeconds = 15;
         private const long RewindAgainSeconds = 60;
         /// <summary>How long a seat may take to say which blocks lie below the elected one on another branch. Another seat is asked at the next turn.</summary>
-        private const int BranchSeconds = 60;
+        internal const int BranchSeconds = 60;
         /// <summary>
         /// How long one seat may be the only one this node takes blocks from. Then its other sources are back, and the next seat goes on from
         /// the height reached. One seat, its way down counted, so leaves a node more than <see cref="VreeElection.ElectSeconds"/> of
@@ -103,8 +103,13 @@ namespace VerifiedXCore.Services
         private static async Task<Block?> BlockAsync(string ip, long height)
         {
             var body = await GetAsync(ip, $"GetBlock/{height}", NodeHttp.MaxBlockAnswerBytes);
-            if (string.IsNullOrEmpty(body) || body == "0" || ProofUtility.ServedBlockRefusal(body) != null) return null;
-            try { return JsonConvert.DeserializeObject<Block>(body, JsonSecurityHelper.PeerObjectSettings); }
+            return string.IsNullOrEmpty(body) || body == "0" || ProofUtility.ServedBlockRefusal(body) != null ? null : BlockFrom(body);
+        }
+
+        /// <summary>A block from the text a node serves it as, or null.</summary>
+        internal static Block? BlockFrom(string text)
+        {
+            try { return JsonConvert.DeserializeObject<Block>(text, JsonSecurityHelper.PeerObjectSettings); }
             catch { return null; }
         }
 
@@ -305,16 +310,17 @@ namespace VerifiedXCore.Services
             if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive || !VreeElection.SignedForItsParent(elected, order.Checkpoint)) return false;
             if (await BranchDownAsync(elected.Height - 1, elected.PrevHash, order.Checkpoint, ip) is not { } branch) return false;
             WentBack? last = null;
-            return await TakeBranchAsync(branch, ip, "TermEnd",
+            return await TakeBranchAsync(branch.Select(b => (b.Height, (string?)b.Hash)), ip, "TermEnd",
                 height => (last = _wentBack is { } went && TermEnd.Seconds() - went.At < BackAgainSeconds ? went : null) == null || (last.For == elected.PrevHash && height > last.Height),
-                height => _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds())) // the time counts from the first, or one branch would keep the others out
+                height => _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds())) == BranchTaken.All // the time counts from the first, or one branch would keep the others out
                 && Holds(elected.Height - 1, elected.PrevHash);
         }
 
         private static bool Holds(long height, string hash) => height <= Globals.LastBlock.Height && BlockchainData.GetBlockHashByHeight(height) == hash;
 
-        private static async Task<Block?> NamedAsync(string ip, long height, string hash) =>
-            await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == hash && b.GetBlockHash() == hash ? b : null;
+        /// <summary>A seat's block at a height: the one of this hash, or whichever it has there when none is given.</summary>
+        internal static async Task<Block?> NamedAsync(string ip, long height, string? hash) =>
+            await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == (hash ?? b.Hash) && b.GetBlockHash() == b.Hash ? b : null;
 
         /// <summary>
         /// The blocks of a seat's branch from the one after the last this node has too up to <paramref name="hash"/> at <paramref name="height"/>,
@@ -336,25 +342,43 @@ namespace VerifiedXCore.Services
             return branch;
         }
 
+        /// <summary>How far a node came on a branch (<see cref="TakeBranchAsync"/>).</summary>
+        internal enum BranchTaken
+        {
+            All,
+            /// <summary>The time was up, or the seat gave no more of a branch whose hashes were not all known: what was taken is good.</summary>
+            PartWay,
+            /// <summary>A block named was not given, or one given was not valid here.</summary>
+            Broken,
+        }
+
         /// <summary>
-        /// Goes over to a seat's <paramref name="branch"/> (<see cref="BranchDownAsync"/>) from the last common block on, each block judged in full.
+        /// Goes over to a seat's <paramref name="branch"/> from the last common block on, each block judged in full.
         /// </summary>
+        /// <param name="branch">Its heights, the lowest first, with the hashes when they are known (<see cref="BranchDownAsync"/>). Without one, what the seat has there is taken when it follows on this node's block below.</param>
         /// <param name="mayGoBack">Whether this node may be taken back to take the block at a height.</param>
         /// <param name="wentBack">It was.</param>
-        internal static async Task<bool> TakeBranchAsync(Stack<(long Height, string Hash)> branch, string ip, string caller, Func<long, bool> mayGoBack, Action<long> wentBack)
+        internal static async Task<BranchTaken> TakeBranchAsync(IEnumerable<(long Height, string? Hash)> branch, string ip, string caller, Func<long, bool> mayGoBack, Action<long> wentBack)
         {
             // Another recovery may have begun while the seat was asked.
-            if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
+            if (ForkRecoveryUtility.IsRecoveryInProgress) return BranchTaken.Broken;
             using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
-            if (sources == null) return false;
+            if (sources == null) return BranchTaken.Broken;
             var began = TermEnd.Seconds();
-            foreach (var (height, hash) in branch)
+            var allNamed = true;
+            foreach (var (height, named) in branch)
             {
-                if (Holds(height, hash)) continue; // came by another way meanwhile
-                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds || await NamedAsync(ip, height, hash) is not { } block) return false;
+                allNamed &= named != null;
+                if (named != null && Holds(height, named)) continue; // came by another way meanwhile
+                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds) return BranchTaken.PartWay;
+                var given = await NamedAsync(ip, height, named);
+                if (given != null && Holds(height, given.Hash)) continue;
+                // Looked at before anything is taken back: only a branch that was named from its top is known to follow on this node's chain.
+                if (given is not { } block || !Holds(height - 1, block.PrevHash)) return allNamed ? BranchTaken.Broken : BranchTaken.PartWay;
+                var hash = block.Hash;
                 if (Globals.LastBlock.Height >= height)
                 {
-                    if (!mayGoBack(height)) return false;
+                    if (!mayGoBack(height)) return BranchTaken.Broken;
                     var times = StateData.TimesTakenBack;
                     await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, caller, block, download: false); // each block above it is asked for here
                     if (StateData.TimesTakenBack != times) wentBack(height);
@@ -364,9 +388,9 @@ namespace VerifiedXCore.Services
                     ForkRecoveryUtility.ApproveIfCertified(block);
                     await BlockValidatorService.ValidateBlock(block, false);
                 }
-                if (!Holds(height, hash)) return false;
+                if (!Holds(height, hash)) return BranchTaken.Broken;
             }
-            return true;
+            return BranchTaken.All;
         }
 
         // ── At the end of a term ────────────────────────────────────────────────────────────────

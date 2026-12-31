@@ -1598,6 +1598,17 @@ namespace VerifiedXCore
         public static long SignedExitPaymentSettlesHeight = long.MaxValue;
         public const long SignedExitPaymentSettlesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a bridge exit whose Base burn is consumed (Bitcoin showed a part of it paid, though a reorganisation
+        /// later dropped that payment) is never failed when its window ends: its burn can be neither exited again nor refunded as a
+        /// whole, so its open parts are refunded to the burner by rule instead (BtcWithdrawals.RefundUnpaidExitParts), each once and
+        /// only once its voiding spend is buried, as for a part of an exit with another part paid. An exit recorded without a burner
+        /// keeps waiting. No earlier than ExitPartRefundHeight, ExitPartUnpaidRefundHeight and ExitPartTakeoverHeight, the rules that
+        /// refund such parts and hold a reopened one until its voiding spend is buried.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long ConsumedBurnExitRefundHeight = long.MaxValue;
+        public const long ConsumedBurnExitRefundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.
@@ -1991,7 +2002,8 @@ namespace VerifiedXCore
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
         /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
         /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
+        /// holder that is no seat, and an S3C key's, counts as before. A new voting topic is counted against the seats in force
+        /// from this height too (StateData.NormalizeNewTopic). No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;

@@ -108,6 +108,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// What a node agreed to by itself counts for a removal proposed in time. That goes by the block it was proposed in, not by its eta less the
+        /// delay now in force: one shortened since makes a removal look late that was not, and one lengthened since a late one in time. Until the
+        /// event is found nothing is proven, and the record stays.
+        /// </summary>
+        [Theory]
+        [InlineData(72, 48, 0, true)]
+        [InlineData(48, 72, 3, false)]
+        [InlineData(48, 48, 0, true)]
+        [InlineData(48, 48, 3, false)]
+        public async Task WhetherARemovalWasProposedInTime_GoesByItsBlock_WhateverTheDelayIsNow(int delayThen, int delayNow, int hoursAfterSigning, bool counts)
+        {
+            var pending = new BaseBridgeService.PendingRemoval(Named, Array.Empty<string>(), new BigInteger(FakeRemovalChain.TimeOf(ProposedIn) + delayThen * 3600L), Height) { Delay = delayNow * 3600L };
+            foreach (var chain in ThreeProviders())
+            {
+                chain.Delay = delayNow * 3600L;
+                chain.Proposed(ProposedIn, pending.Eta, underNonce: 7, Named, Height);
+            }
+            var digest = VbtcbTypedData.ProposeRemovalDigest(pending.Validators, pending.Casters, Height, 7, BaseBridgeService.BaseChainId, Contract);
+            var signedAt = FakeRemovalChain.TimeOf(ProposedIn) - hoursAfterSigning * 3600L;
+            BaseRemovalOverride.Save(Contract, digest, 7, Named, new BaseBridgeService.PendingRemoval(Array.Empty<string>(), Array.Empty<string>(), 0),
+                TimeSpan.FromSeconds(signedAt + 90 * 60 - VerifiedXCore.Utilities.TimeUtil.GetTime()));
+
+            Assert.Equal(Named, NamedFor(pending));
+            Assert.Null(Record(digest)!.BoundTo);
+            await BaseRemovalProposal.SearchAsync(pending);
+            Assert.Equal(new BigInteger(7), BaseRemovalProposal.ProposedUnder(pending));
+            Assert.Equal(counts ? Named : Array.Empty<string>(), NamedFor(pending));
+            Assert.Equal(counts ? BaseRemovalProposal.IdentityOf(Contract, pending) : null, Record(digest)?.BoundTo);
+            Assert.Equal(counts, Record(digest) != null);
+        }
+
+        /// <summary>
         /// The removal was proposed, cancelled and proposed again in one block: two events carry what the contract shows,
         /// and the pending one's is the later. One provider leaves the later one out, so its search ends at the earlier
         /// event, which the others have too. That is not the same sighting as theirs: the earlier nonce is not taken.

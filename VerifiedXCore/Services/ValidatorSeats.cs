@@ -979,6 +979,10 @@ namespace VerifiedXCore.Services
         internal static bool InReference(ValidatorSeatRow row) =>
             row.State == SeatState.Seat || row.State == SeatState.Suspended || (row.State == SeatState.Queued && row.Returning);
 
+        /// <summary>Whether an address lost its seat while it was suspended, not at its own request, and has shown no life since the suspension.</summary>
+        internal static bool LostBySilence(ValidatorSeatRow row) =>
+            row.State == SeatState.Out && row.SuspendedAtHeight > row.ExitPointHeight && row.LastSignOfLifeHeight < row.SuspendedAtHeight;
+
         /// <summary>
         /// Whether a row, as the change point <paramref name="height"/> leaves it, is in the count the ceremony stop compares P with
         /// (<see cref="SeatSetRow.Reference"/>): <see cref="InReference"/>, but from Globals.ExitClockTimeAwayHeight not a seat outside P
