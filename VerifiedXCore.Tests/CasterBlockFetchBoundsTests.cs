@@ -402,17 +402,31 @@ namespace VerifiedXCore.Tests
         {
             const int references = 2_000;
             var body = Referencing(20_000, references);
-            Serving(body);
+            void CheckEntries(Block block)
+            {
+                Assert.Equal(references + 1, block.Transactions.Count);
+                Assert.Equal(20_000, block.Transactions[0].Data!.Length);
+                Assert.DoesNotContain(block.Transactions.Skip(1), t => ReferenceEquals(t, block.Transactions[0]));
+                Assert.All(block.Transactions.Skip(1), t => Assert.Null(t.Data));
+                var servedOn = Newtonsoft.Json.JsonConvert.SerializeObject(block);
+                Assert.True(servedOn.Length <= body.Length + references * 512L, $"{servedOn.Length} chars served on from a {body.Length}-char answer");
+            }
 
+            // A reference is an ordinary member. The other entries have no Amount or Fee.
+            // Their default zero is written as 0.0, so the next caster would read a different copy.
+            Assert.Null(ProofUtility.ServedBlockRefusal(body));
+            var read = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(body, JsonSecurityHelper.PeerObjectSettings)!;
+            CheckEntries(read);
+            Assert.False(HeldClaimResolver.CanBeOffered(read));
+            var serving = Serving(body);
+            Assert.Null(await Fetch(restarting));
+            Assert.Equal(1, serving.Requests);
+
+            // The same entries with the amounts as the next caster reads them can be offered again.
+            Serving(body.Replace("{\"$ref\":\"1\"}", "{\"$ref\":\"1\",\"Amount\":0.0,\"Fee\":0.0}"));
             var block = await Fetch(restarting);
-
-            // Taken, as the text is within a block's bounds, but it holds no entry twice: served on, it is about as long as
-            // the answer was, not one copy of the first transaction's Data for every entry.
             Assert.NotNull(block);
-            Assert.Equal(references + 1, block!.Transactions.Count);
-            Assert.DoesNotContain(block.Transactions.Skip(1), t => ReferenceEquals(t, block.Transactions[0]));
-            var servedOn = Newtonsoft.Json.JsonConvert.SerializeObject(block);
-            Assert.True(servedOn.Length <= body.Length + references * 512L, $"{servedOn.Length} chars served on from a {body.Length}-char answer");
+            CheckEntries(block!);
         }
 
         [Theory]

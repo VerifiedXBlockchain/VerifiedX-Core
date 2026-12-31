@@ -329,14 +329,12 @@ namespace VerifiedXCore.Tests
             Note($"reads at {PlainHeight:N0}: {Reads(counts)}");
             NoteMachine();
 
-            // A plain block start is handed no waiting row: the expiry's query returns only the rows falling due (none here). The retry block
-            // reads every waiting row twice (the retry of every waiting request, and the search for bridge exit parts to
-            // refund among every waiting row, BtcWithdrawals.RefundUnpaidExitParts) and every pinned row twice (the fee
-            // raise of stuck exits and sweeps reads every pinned row; the retry reads each vault's pinned rows once, the holder
-            // of the vault's coin among them, not read again as its holder).
+            // Nothing expires on the plain block. The retry and RefundUnpaidExitParts each read every waiting row.
+            // The retry reads the one pinned withdrawal per vault to see if it can take its coins. The fee raise
+            // looks up only exit parts and sweeps, so it never reads these ordinary pinned withdrawals.
             Assert.Equal(rows, Waiting());
             Assert.Equal(0, plainRows);
-            Assert.Equal(2L * rows + 2L * vaults, retryRows);
+            Assert.Equal(2L * rows + vaults, retryRows);
         }
 
         /// <summary>

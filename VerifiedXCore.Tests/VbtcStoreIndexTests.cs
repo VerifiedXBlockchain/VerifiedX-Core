@@ -332,6 +332,7 @@ namespace VerifiedXCore.Tests
             var expected = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in rows.Find(x => x.SmartContractUID == vault))
                 if ((row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting || row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned
+                        || row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Held
                         || (row.State == VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Settled && row.ShareReturnSats > 0 && row.ShareReturnedAtVfxHeight == 0))
                     && !row.IsSweep && !row.IsBridgeExit && !string.IsNullOrEmpty(row.Requester))
                     expected.Add(row.Requester);

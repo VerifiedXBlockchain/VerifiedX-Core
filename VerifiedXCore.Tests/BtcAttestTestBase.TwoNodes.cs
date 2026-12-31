@@ -70,6 +70,15 @@ namespace VerifiedXCore.Tests
         protected static BlockSettings SettingsNow() =>
             new(HeightSettings.Select(f => (long)f.GetValue(null)!).ToArray(), SwitchSettings.Select(f => f.GetValue(null)).ToArray());
 
+        protected static BlockSettings ReadingTurnsEachTime(BlockSettings settings)
+        {
+            var turn = Array.FindIndex(SwitchSettings, f => f.DeclaringType == typeof(BtcWithdrawals)
+                && f.Name == nameof(BtcWithdrawals.ReadTurnEachTimeForTests));
+            var switches = (object?[])settings.Switches.Clone();
+            switches[turn] = true;
+            return settings with { Switches = switches };
+        }
+
         protected static void Use(BlockSettings settings)
         {
             for (var i = 0; i < HeightSettings.Length; i++) HeightSettings[i].SetValue(null, settings.Heights[i]);
