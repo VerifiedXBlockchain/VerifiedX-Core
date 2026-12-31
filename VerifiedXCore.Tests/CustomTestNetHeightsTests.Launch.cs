@@ -168,9 +168,11 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Why a new chain of this release has no committee from its start, or null. The committee is read from the chain, which begins with
         /// the anchor record: the release pins its hash and ships the record, so that every producer can carry it (Services.MembershipChain).
-        /// It has to be the record the seeds sign together at block 0 (Services.BootstrapCoordinationService): they sign no other
-        /// first one there. A node stores a later record only on the one it holds, so on a chain that begins with another one no committee
-        /// follows the first, and the chain stops at the end of that committee's term.
+        /// It names the seeds, as the record they sign together at block 0 does (Services.BootstrapCoordinationService), from that one's height or
+        /// one of the next. A node takes the chain's in the place of its own with the first block (Services.CasterMembershipStore.FollowChain), but
+        /// what replaces a committee takes effect after it: from a record that begins far ahead none could, and the chain would stop with its term.
+        /// Every start of a chain with the same seeds pins a height of its own: records name no chain, so on the same first record
+        /// those the committee of an earlier try signed would be this chain's too, for anyone who kept them to hand in.
         /// </summary>
         private static string? NoFirstCommittee(string genesis)
         {
@@ -180,8 +182,9 @@ namespace VerifiedXCore.Tests
             var first = new Models.Block { Height = Globals.MembershipChainHeight };
             first.MembershipRun = new() { first.Height >= Globals.MembershipRunFormHeight ? Services.MembershipRecordForm.Unsigned(anchor) : anchor };
             if (Services.MembershipChain.RunRefusal(first) is { } refusal) return $"the first block cannot carry the membership anchor: {refusal}";
-            var seeds = Services.CasterMembershipStore.BuildGenesisRecord(Services.CasterMembershipStore.GenesisBoundaryMargin);
-            return anchor.RecordHash == seeds.RecordHash ? null : NotTheSeeds;
+            var from = anchor.EffectiveFromHeight;
+            return from is >= Services.CasterMembershipStore.GenesisBoundaryMargin and <= 2 * Services.CasterMembershipStore.GenesisBoundaryMargin
+                && anchor.RecordHash == Services.CasterMembershipStore.BuildGenesisRecord(from).RecordHash ? null : NotTheSeeds;
         }
 
         [Fact]
@@ -196,12 +199,14 @@ namespace VerifiedXCore.Tests
             Assert.Null(CommitteeOf(anchor.RecordHash, anchor));
         }
 
-        /// <summary>A shipped record that hashes to the pin is not enough: it has to be the seeds' own (no casters named: theirs), from the height they give it.</summary>
+        /// <summary>A shipped record that hashes to the pin is not enough: it has to be the seeds' own (no casters named: theirs), from the height they give it or one of the next.</summary>
         [Theory]
         [InlineData(32, null, null)]
         [InlineData(1, null, NotTheSeeds)]
         [InlineData(31, null, NotTheSeeds)]
-        [InlineData(33, null, NotTheSeeds)]
+        [InlineData(33, null, null)] // the next try's
+        [InlineData(64, null, null)]
+        [InlineData(65, null, NotTheSeeds)]
         [InlineData(7_841_361, null, NotTheSeeds)] // as a record left from another chain
         [InlineData(32, "a,b,c", NotTheSeeds)]
         [InlineData(32, "", "the first block cannot carry the membership anchor: the anchor has no casters")]
@@ -216,7 +221,7 @@ namespace VerifiedXCore.Tests
             else Assert.StartsWith(why, refused);
         }
 
-        private const string NotTheSeeds = "the membership anchor is not the record the seeds of this release make at block 0";
+        private const string NotTheSeeds = "the membership anchor is not a first record of this release's seeds, from block 32 to 64";
 
         private static string? CommitteeOf(string pinned, Models.CasterMembershipRecord? shipped)
         {

@@ -26,9 +26,9 @@ namespace VerifiedXCore.Services
         internal static long RetainHeights => Math.Max(200, Globals.SigningRecordBlocks);
         /// <summary>How many heights below the newest claim a signed block's body is kept: only one not yet committed is ever asked for.</summary>
         private const long RetainBlockHeights = 2;
-        private const string COLLECTION_NAME = "rsrv_attestation_signed";
-        private const string BLOCK_COLLECTION_NAME = "rsrv_attestation_signed_block";
-        private const string PRUNED_COLLECTION_NAME = "rsrv_attestation_pruned";
+        internal const string COLLECTION_NAME = "rsrv_attestation_signed";
+        internal const string BLOCK_COLLECTION_NAME = "rsrv_attestation_signed_block";
+        internal const string PRUNED_COLLECTION_NAME = "rsrv_attestation_pruned";
 
         /// <summary>Heights below <see cref="Height"/> were pruned from the record (Id = 1): what it held there is unknown.</summary>
         public class PrunedBelow

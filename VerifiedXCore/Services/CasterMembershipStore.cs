@@ -20,7 +20,8 @@ namespace VerifiedXCore.Services
     public static class CasterMembershipStore
     {
         private const string COLLECTION_NAME = "rsrv_caster_membership";
-        private const string SIGNED_MARKER_COLLECTION = "rsrv_membership_signed";
+        internal const string SIGNED_MARKER_COLLECTION = "rsrv_membership_signed";
+        internal const string SIGNED_ELECTION_COLLECTION = "rsrv_vree_signed";
         private const string RESET_MARKER_COLLECTION = "rsrv_membership_reset";
 
         /// <summary>Where this node's operator last reset the membership store.</summary>
@@ -225,7 +226,7 @@ namespace VerifiedXCore.Services
         {
             lock (Mut)
             {
-                var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
+                var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION);
                 if (col == null) return false;
                 var id = ElectionMarkId(epochHash, rung, effectiveHeight);
                 var existing = col.FindById(id);
@@ -258,7 +259,7 @@ namespace VerifiedXCore.Services
         {
             lock (Mut)
             {
-                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash; }
+                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION).FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash; }
                 catch { return null; }
             }
         }
@@ -274,7 +275,7 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
+                    var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION);
                     if (col == null) return false;
                     recordHash = col.FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash;
                     return true;
@@ -376,6 +377,8 @@ namespace VerifiedXCore.Services
         /// Wave 6: arms cert enforcement from the stored genesis record (idempotent). The genesis
         /// EffectiveFromHeight is the boundary between historical cert-free blocks and new-rules
         /// blocks. Called on genesis install/adopt and on first store read after boot.
+        /// A chain that begins with this very record asks for certificates from its first block on (ConsensusCertificateVerifier.Required),
+        /// so its casters attach, complete and wait for them from there too.
         /// </summary>
         private static void TryArmFromGenesis()
         {
@@ -383,10 +386,10 @@ namespace VerifiedXCore.Services
             var col = Collection();
             var genesis = col?.FindById(0L);
             if (genesis == null) return;
-            Globals.CertEnforceHeight = genesis.EffectiveFromHeight;
+            Globals.CertEnforceHeight = Math.Min(genesis.EffectiveFromHeight, MembershipChain.StartingWith(genesis) ?? long.MaxValue);
             _armed = true;
             CasterLogUtility.Log(
-                $"MEMBERSHIP: ARMED from genesis record — record era + cert enforcement active from height {genesis.EffectiveFromHeight}.",
+                $"MEMBERSHIP: ARMED from genesis record — record era + cert enforcement active from height {Globals.CertEnforceHeight}.",
                 "MEMBERSHIP");
         }
 
@@ -890,6 +893,14 @@ namespace VerifiedXCore.Services
                 { reason = "genesis effective height"; return false; }
                 if (ComputeRecordHash(candidate) != candidate.RecordHash)
                 { reason = "genesis recordHash mismatch"; return false; }
+
+                // The release pins the hash of the record its chain begins with. That record is trusted by the pin, not by its
+                // signatures: the block that carries it leaves them out, so a node that took it from there passes it on without any.
+                // Where the chain begins with the seeds' first record, every other first record is of another chain.
+                if (string.Equals(candidate.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (MembershipChain.ShippedAnchor() is { RecordSeq: 0 })
+                { reason = "genesis is not the first record of this chain"; return false; }
 
                 var expectedSeeds = SeedNodeService.GetBootstrapSeedPeers()
                     .Select(p => p.ValidatorAddress)
@@ -1593,7 +1604,10 @@ namespace VerifiedXCore.Services
         /// on top of it: left as the head, every later proposal would build on a record no block can carry, every later
         /// election would be refused as an old one, and the committee could never change again (the head is the chain's record
         /// once more). The marks this node keeps of what it signed are released for every sequence above the chain's record
-        /// whose record can no longer be carried, so it can sign another set there. Returns whether the head changed.
+        /// whose record can no longer be carried, so it can sign another set there.
+        /// A chain that begins with the first record of all (seq 0) is taken over whole, by a node that holds none or another chain's
+        /// too: a later record is stored only on the one before it, so such a node could store none of the chain's elections or resets.
+        /// A node that does not hold the later record another chain begins with keeps what it holds. Returns whether the head changed.
         /// It is called after every block, so what is compared is what is kept of the records (<see cref="GetBySeq"/>); what a change
         /// replaces is read from the store.
         /// </summary>
@@ -1606,7 +1620,7 @@ namespace VerifiedXCore.Services
             {
                 var col = Collection();
                 var before = GetCurrent();
-                if (col == null || before == null) return false; // a node that holds no records keeps none
+                if (col == null || (before == null && chain[0].RecordSeq != 0)) return false;
 
                 // The chain decides: from the first of its records this node holds otherwise, its own records give way.
                 for (var i = 0; i < chain.Count; i++)
@@ -1614,11 +1628,22 @@ namespace VerifiedXCore.Services
                     var r = chain[i];
                     var held = GetBySeq(r.RecordSeq);
                     if (held != null && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (i == 0) break; // the anchor itself is not held here: this node's records are of another history, left as they are
+                    if (i == 0 && r.RecordSeq != 0) break; // the anchor itself is not held here, and the records before it are not on the chain
                     BeginsToWrite();
-                    foreach (var stale in col.Query().Where(x => x.RecordSeq >= r.RecordSeq).ToList()) col.Delete(stale.RecordSeq);
-                    foreach (var c in chain.Skip(i)) Put(col, c);
+                    var began = DbContext.DB_Config.BeginTrans(); // cut off half way, the node would hold no record at all
+                    try
+                    {
+                        foreach (var stale in col.Query().Where(x => x.RecordSeq >= r.RecordSeq).ToList()) col.Delete(stale.RecordSeq);
+                        foreach (var c in chain.Skip(i)) Put(col, c);
+                        if (began) DbContext.DB_Config.Commit();
+                    }
+                    catch
+                    {
+                        if (began) DbContext.DB_Config.Rollback();
+                        throw;
+                    }
                     _cachedHead = null;
+                    if (i == 0) _armed = false; // certificates are asked for from this chain's first record on
                     CasterLogUtility.Log($"MEMBERSHIP: records from seq {r.RecordSeq} now follow the chain (head seq {chain[^1].RecordSeq}).", "MEMBERSHIP");
                     break;
                 }
@@ -1654,7 +1679,7 @@ namespace VerifiedXCore.Services
                         }
 
                 var after = GetCurrent();
-                return !string.Equals(before.RecordHash, after?.RecordHash, StringComparison.OrdinalIgnoreCase);
+                return !string.Equals(before?.RecordHash, after?.RecordHash, StringComparison.OrdinalIgnoreCase);
             }
             catch when (CountsAsAChange()) { throw; }
         }

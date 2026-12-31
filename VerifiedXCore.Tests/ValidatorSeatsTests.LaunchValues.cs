@@ -189,14 +189,16 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The casters hold the record the seeds made at block 0. The record that replaces a committee extends the chain's, and a node stores it only
-        /// on the one it holds itself. So where the chain began with another record, though it names the same casters, no node has the next one.
+        /// The record that replaces a committee extends the chain's, and a node stores it only on the one it holds itself. The casters hold the record
+        /// the seeds made at block 0; where the chain began with another one that names the same casters, they hold that one after the first block.
+        /// What replaces it takes effect after it, so a first record from a height far ahead leaves the committee as it is until then.
         /// </summary>
         [Theory]
         [InlineData(32, true)]
-        [InlineData(1, false)]
+        [InlineData(33, true)] // the next try's
+        [InlineData(1, true)]
         [InlineData(7_841_361, false)]
-        public async Task LaunchValues_TheCommitteeCanBeReplacedOnlyWhereTheChainBeganWithTheSeedsRecord(long effective, bool replaced)
+        public async Task LaunchValues_TheCommitteeCanBeReplaced_WhicheverFirstRecordTheSeedsHeld(long effective, bool atOnce)
         {
             using var anchored = new AnchoredFromTheStart();
             ResetForFirstSeats();
@@ -227,8 +229,9 @@ namespace VerifiedXCore.Tests
 
                 CasterMembershipStore.FollowChain(MembershipChain.ChainAt(2)!, 2);
                 var held = CasterMembershipStore.GetCurrent()!;
-                Assert.Equal(made.RecordHash, held.RecordHash);
-                Assert.Equal(replaced, MembershipChain.RecordFor(2)!.RecordHash == held.RecordHash);
+                Assert.Equal(anchor.RecordHash, held.RecordHash);
+                Assert.Equal(MembershipChain.RecordFor(2)!.RecordHash, held.RecordHash);
+                Assert.Equal(1, Globals.CertEnforceHeight); // the casters wait for a certificate wherever a block needs one
 
                 await Apply(39);
                 Globals.LastBlock.Timestamp -= 2 * CasterMembershipStore.BootstrapResetMinStallSeconds; // a stall the seeds may end
@@ -239,13 +242,12 @@ namespace VerifiedXCore.Tests
                     RecordSeq = chains.RecordSeq + 1, EffectiveFromHeight = Math.Max(chains.EffectiveFromHeight + 1, 40), PrevRecordHash = chains.RecordHash,
                     ChangeType = CasterMembershipStore.BootstrapResetChangeType, Casters = made.Casters,
                 });
-                Assert.Equal(replaced, CasterMembershipStore.TryAppend(reset, out var refused));
-                Assert.Equal(replaced ? "" : "prevRecordHash mismatch", refused);
+                Assert.True(CasterMembershipStore.TryAppend(reset, out var refused), refused);
 
                 var next = new Block { Height = 40, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
                 VreeElection.AttachRecord(next); // as the caster that certifies the block
-                Assert.Equal(replaced ? reset.RecordHash : null, next.MembershipRecord?.RecordHash);
-                Assert.Equal(replaced ? VreeElection.CarriedVerdict.Valid : VreeElection.CarriedVerdict.None, VreeElection.JudgeCarried(next));
+                Assert.Equal(atOnce ? reset.RecordHash : null, next.MembershipRecord?.RecordHash);
+                Assert.Equal(atOnce ? VreeElection.CarriedVerdict.Valid : VreeElection.CarriedVerdict.None, VreeElection.JudgeCarried(next));
             }
             finally
             {
@@ -271,11 +273,16 @@ namespace VerifiedXCore.Tests
             private static void Forget()
             {
                 MembershipChain.ResetForTests();
+                typeof(CasterMembershipStore).GetField("_armed", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, false); // as in a node that has just started
                 CasterMembershipStore.InvalidateCache();
             }
 
-            public void Pin(CasterMembershipRecord anchor, bool shipped) =>
+            /// <summary>A node that starts with a release that pins <paramref name="anchor"/>, and the records it held.</summary>
+            public void Pin(CasterMembershipRecord anchor, bool shipped)
+            {
                 (Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = (anchor.RecordHash, shipped ? Newtonsoft.Json.JsonConvert.SerializeObject(anchor) : "");
+                Forget();
+            }
 
             public void Dispose()
             {

@@ -84,8 +84,10 @@ namespace VerifiedXCore.Services
             "fnvotes", "fnckpt",
         };
 
-        internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources =>
-            Specs.Where(s => CommittedTags.Contains(s.Tag)).Select(s => (s.Tag, s.SourceDb, s.SourceColl));
+        internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> CommittedSources => Sources.Where(s => CommittedTags.Contains(s.Tag));
+
+        /// <summary>Every collection the blocks make, with those outside the state commitment (GenesisRules.StateRefusal asks them all).</summary>
+        internal static IEnumerable<(string Tag, Func<LiteDatabase?> Db, string Coll)> Sources => Specs.Select(s => (s.Tag, s.SourceDb, s.SourceColl));
 
         private static readonly SnapColl[] Specs =
         {

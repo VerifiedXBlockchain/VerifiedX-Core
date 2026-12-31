@@ -365,6 +365,14 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The height of the block that has to start the chain by carrying <paramref name="first"/>, where that is the first record of all
+        /// and the release ships it (<see cref="NotStartedRefusal"/> takes no other block there); null where the chain begins otherwise.
+        /// </summary>
+        internal static long? StartingWith(CasterMembershipRecord first) =>
+            Configured && first.RecordSeq == 0 && string.Equals(first.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase)
+                && ShippedAnchor() != null ? Math.Max(Globals.MembershipChainHeight, Globals.ReportV3RemainderRulesHeight) : null;
+
+        /// <summary>
         /// Whether this node can judge the records <paramref name="block"/> carries now (<see cref="Judging"/>, <see cref="RunRefusal"/>): the block
         /// is on its tip, whose state is complete, and the records in force before it are here, unless its run begins with the anchor.
         /// </summary>

@@ -198,10 +198,11 @@ namespace VerifiedXCore.Services
         /// From the V2 height, the context the committee reads of one count are made in: <paramref name="block"/>'s own, as block
         /// validation reads them (<see cref="MembershipChain.Judging"/>), so the attestors and the quorum come from the same chain
         /// record (or the election or reset the block validly carries) as the committee field its texts must name, never from a
-        /// record this node merely holds for the next height. Null below that height: those reads are as they were.
+        /// record this node merely holds for the next height. Null below that height: those reads are as they were. The block that starts
+        /// the chain is read so at any height: it is certified by the committee of the record it carries, which no block below it gives.
         /// </summary>
         public static IDisposable? JudgingFromV2(Block block) =>
-            ConsensusMessageFormatter.NamesTheChainAt(block.Height) ? MembershipChain.Judging(block) : null;
+            ConsensusMessageFormatter.NamesTheChainAt(block.Height) || MembershipChain.AnchorStartedBy(block) != null ? MembershipChain.Judging(block) : null;
 
         /// <summary>
         /// What one block's attestations are counted against, fixed once where they are collected: below

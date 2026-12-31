@@ -287,7 +287,7 @@ namespace VerifiedXCore.Data
         private static LiteDatabase OpenReserve(string file)
         {
             var writes = new StoreRoom.CollectionRevision(RSRV_RESERVE_TRANSACTIONS);
-            var db = new LiteDatabase(new StoreRoom(OpenEngine(file), writes));
+            var db = Named(new LiteDatabase(new StoreRoom(OpenEngine(file), writes)), file);
             ReserveWrites.Add(db, writes);
             return db;
         }
@@ -332,9 +332,14 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             DB = OpenBlocks(path + RSRV_DB_NAME, mapper);
-            if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
+            StopIf(Services.GenesisRules.StoreRefusal(allowEmpty: true), DB);
+            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
+            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
+            static void StopIf(string? why, params LiteDatabase[] opened)
             {
-                DB.Dispose();
+                if (why == null) return;
+                foreach (var db in opened) db.Dispose();
                 throw new Services.GenesisRules.WrongChainException(why);
             }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
@@ -342,13 +347,10 @@ namespace VerifiedXCore.Data
             DB_Assets = Open(path + RSRV_DB_ASSETS);
             DB_AssetQueue = Open(path + RSRV_DB_ASSET_QUEUE);
             DB_WorldStateTrei = Open(path + RSRV_DB_WSTATE_TREI);
-            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
-            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
             DB_Wallet = Open(path + RSRV_DB_WALLET_NAME);
             DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
             DB_Peers = Open(path + RSRV_DB_PEERS_NAME);
             DB_Banlist = Open(path + RSRV_DB_BANLIST_NAME);
-            DB_Config = Open(path + RSRV_DB_CONFIG);
             DB_Beacon = Open(path + RSRV_DB_BEACON);
             DB_DNR = Open(path + RSRV_DB_DNR);
             DB_DecShopStateTrei = Open(path + RSRV_DB_DECSHOPSTATE_TREI);
@@ -368,8 +370,13 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
+
+            // Every store the state lies in is open. The state first: the other check notes the chain in the config database.
+            if (ConfigExistedAtOpen) DB_Config = Open(path + RSRV_DB_CONFIG);
+            StopIf(Services.GenesisRules.StateRefusal(), Stores().Select(s => s.Db).ToArray());
+            if (ConfigExistedAtOpen) StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
+
             Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
@@ -486,6 +493,13 @@ namespace VerifiedXCore.Data
             DB_DST.Pragma("UTC_DATE", true);
 
             MigrateLegacyAssetTypeNames();
+
+            // One that was missing is made last. A start that ends before leaves none, and the next one still knows that what this node signed is lost.
+            if (!ConfigExistedAtOpen)
+            {
+                DB_Config = Open(path + RSRV_DB_CONFIG);
+                StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
+            }
         }
 
         /// <summary>
