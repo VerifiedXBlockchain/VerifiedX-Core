@@ -356,6 +356,7 @@ namespace VerifiedXCore.Data
             DB_Keystore = Open(path + RSRV_DB_KEYSTORE);
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
+            Vote.EnsureIndexes(DB_Vote);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
             DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
@@ -781,6 +782,7 @@ namespace VerifiedXCore.Data
             DB_Keystore = Open(path + RSRV_DB_KEYSTORE);
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
+            Vote.EnsureIndexes(DB_Vote);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
             DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
