@@ -272,7 +272,7 @@ namespace VerifiedXCore.Models
         private sealed class AdmissionReads : IDisposable
         {
             private readonly TwoGenerationCache<string, (long Version, Transfers Rows)> _senders =
-                new(512, 65_536, entry => entry.Rows.Count, StringComparer.Ordinal);
+                new(512, 262_144, entry => entry.Rows.Count, StringComparer.Ordinal); // senders and rows a generation
             private readonly HashSet<string> _reading = new(StringComparer.Ordinal);
             private int _blocks;
             private long _before;
