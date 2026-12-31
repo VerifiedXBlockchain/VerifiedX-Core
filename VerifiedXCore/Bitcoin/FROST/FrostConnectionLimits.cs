@@ -14,14 +14,15 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// <see cref="ValidatorTotal"/> connections, one address at most <see cref="PerValidator"/>, so validators reach
     /// each other for signing, key ceremonies, backups and Bitcoin reports whatever other callers do;</item>
     /// <item>every other source shares <see cref="OtherTotal"/> connections, one network
-    /// (<see cref="RemoteIp.Group"/>) at most <see cref="PerOtherSource"/>;</item>
+    /// (<see cref="RemoteIp.Group"/>) at most <see cref="PerOtherSource"/>, and one IPv6 site, which has many such networks
+    /// (<see cref="RemoteIp.Site(IPAddress)"/>), at most <see cref="PerOtherIPv6Site"/>;</item>
     /// <item>the node's own operator (loopback) has <see cref="Loopback"/>.</item>
     /// </list>
     /// A connection kept open with no request on it does not keep a caller out: when a source or a budget is full, a
     /// connection that has been idle for <see cref="IdleSecondsBeforeMakingRoom"/> is closed to make room (see
     /// <see cref="TryAdmit"/>). Only when nothing is idle is the new connection closed unanswered. A request counts as
-    /// one only while its body arrives at <see cref="MinRequestBodyBytesPerSecond"/> or faster; the server drops a
-    /// slower one.
+    /// one only while its body arrives at <see cref="MinRequestBodyBytesPerSecond"/> or faster (on the beacon's and the
+    /// arbiter's port at Kestrel's own, lower rate); the server drops a slower one.
     /// <see cref="FrostPeerHttp"/> keeps this node's own requests to a validator inside one source's limit.
     /// The node's other HTTP ports count their connections the same way, each with numbers of its own (<see cref="Room"/>).
     /// </summary>
@@ -40,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             public int PerValidator { get; init; } = FrostConnectionLimits.PerValidator;
             public int ValidatorTotal { get; init; } = FrostConnectionLimits.ValidatorTotal;
             public int PerOtherSource { get; init; } = FrostConnectionLimits.PerOtherSource;
+            public int PerOtherIPv6Site { get; init; } = FrostConnectionLimits.PerOtherIPv6Site;
             public int OtherTotal { get; init; } = FrostConnectionLimits.OtherTotal;
             public int Loopback { get; init; } = FrostConnectionLimits.Loopback;
             /// <summary>Kestrel's own ceiling for the port (<see cref="FrostConnectionLimits.ServerTotal"/>): above every budget, so that these decide first.</summary>
@@ -57,6 +59,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const int ValidatorTotal = PerValidator * FrostDkgAttestation.MaxParticipants;
         /// <summary>Connections one network that is not a registered validator's address may hold.</summary>
         public const int PerOtherSource = 16;
+        /// <summary>
+        /// Connections the networks of one IPv6 /48 may hold together that are not registered validators' addresses: a site is
+        /// handed a /48 and can use every /64 in it.
+        /// </summary>
+        public const int PerOtherIPv6Site = 4 * PerOtherSource;
         /// <summary>Connections all sources that are not registered validators may hold together.</summary>
         public const int OtherTotal = 256;
         /// <summary>Connections the node's own operator (loopback) may hold.</summary>
@@ -84,6 +91,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// The room on the validators' API port. A caster runs up to sixteen burn rounds at once, each of which posts to every other
         /// caster, beside the calls of the block round, so it has 64; sixteen casters' worth is several committees. A validator
         /// and any other network have what they have on the FROST port, for 512 validators and for twice the others.
+        /// Measured with every place held by the head of a request that is not finished: the process has 950 MB, 55 MB of them for
+        /// the 512 others, and 80 MB with none held.
         /// </summary>
         internal static readonly Room CasterApiRoom = new()
         {
@@ -106,18 +115,23 @@ namespace VerifiedXCore.Bitcoin.FROST
             || VerifiedXCore.Services.SeedNodeService.GetBootstrapSeedPeers().Any(seed => seed.PeerIP == address);
 
         /// <summary>
-        /// The room on a port that serves everybody alike, whoever they are: a node asks a beacon for one file after the other, and an
-        /// arbiter one question after the other, on a connection each at most.
+        /// The room on the arbiter's port, which serves everybody alike: a node asks it one question after the other.
         /// </summary>
-        internal static readonly Room PublicRoom = new() { ValidatorTotal = 0, PerOtherSource = 32, OtherTotal = 512 };
+        internal static readonly Room ArbiterRoom = new() { ValidatorTotal = 0, PerOtherSource = 32, OtherTotal = 512 };
+
+        /// <summary>
+        /// The room on a beacon's file port, which serves everybody alike. A node sends the files of one transfer one after the other,
+        /// but of every transfer under way at once: 128 of them. It fetches one file at a time.
+        /// </summary>
+        internal static readonly Room BeaconRoom = new() { ValidatorTotal = 0, PerOtherSource = 128, PerOtherIPv6Site = 256, OtherTotal = 1024 };
 
         /// <summary>The limits the running beacon's file server enforces.</summary>
-        internal static readonly FrostConnectionLimits BeaconFiles = ForPublicPort();
+        internal static readonly FrostConnectionLimits BeaconFiles = ForPublicPort(BeaconRoom);
         /// <summary>The limits the running arbiter enforces.</summary>
-        internal static readonly FrostConnectionLimits Arbiter = ForPublicPort();
+        internal static readonly FrostConnectionLimits Arbiter = ForPublicPort(ArbiterRoom);
 
-        /// <summary>Limits of their own for one such port: <see cref="PublicRoom"/>.</summary>
-        internal static FrostConnectionLimits ForPublicPort(Func<long>? nowMs = null) => new(Array.Empty<string>, nowMs, PublicRoom);
+        /// <summary>The limits of a port that serves everybody alike, whoever they are.</summary>
+        internal static FrostConnectionLimits ForPublicPort(Room room, Func<long>? nowMs = null) => new(Array.Empty<string>, nowMs, room);
 
         /// <summary>The request bodies counted for the callers these limits place.</summary>
         internal readonly FrostRequestBodyLimits Bodies = new();
@@ -135,6 +149,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         private readonly Func<string, bool>? _isCaster;
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Place>> _bySource = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<Place>> _bySite = new(StringComparer.Ordinal);
         private readonly Budget _casterBudget;
         private readonly Budget _validatorBudget;
         private readonly Budget _otherBudget;
@@ -173,19 +188,19 @@ namespace VerifiedXCore.Bitcoin.FROST
             });
         }
 
-        private static readonly object SharedGate = new();
-        private static (IReadOnlyCollection<string>? Addresses, long At)? _shared;
+        private sealed record SharedRead(IReadOnlyCollection<string> Addresses, long At);
+        private static volatile SharedRead? _shared;
 
-        /// <summary><see cref="FundedValidatorAddresses"/> for the ports that ask for it: read once for all of them, each <see cref="ValidatorsFreshForMs"/>.</summary>
+        /// <summary>
+        /// <see cref="FundedValidatorAddresses"/> for the ports that ask for it: one takes what another read within
+        /// <see cref="ValidatorsFreshForMs"/>. Neither waits for the other's read.
+        /// </summary>
         private static IReadOnlyCollection<string>? SharedValidatorAddresses()
         {
-            lock (SharedGate)
-            {
-                if (_shared is { Addresses: not null } shared && Environment.TickCount64 - shared.At < ValidatorsFreshForMs) return shared.Addresses;
-                var read = FundedValidatorAddresses();
-                _shared = (read, Environment.TickCount64);
-                return read;
-            }
+            if (_shared is { } shared && Environment.TickCount64 - shared.At < ValidatorsFreshForMs) return shared.Addresses;
+            var read = FundedValidatorAddresses();
+            if (read != null) _shared = new(read, Environment.TickCount64);
+            return read;
         }
 
         /// <summary>
@@ -365,7 +380,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// A place for a new connection from <paramref name="remote"/>, given back when disposed; null when it has none.
-        /// When the source is at its own limit, its connection that has been idle longest gives up its place. When the
+        /// When the source, or the IPv6 site it is in, is at its own limit, its connection that has been idle longest gives up its place. When the
         /// source's budget is full, the place comes from the source holding the most, if that is more than this source
         /// holds: again the connection idle longest; failing that, from this source's own connection idle longest. A connection serving a request is not chosen; one whose request
         /// arrives in the instant after it was chosen is closed with it, and its caller connects again.
@@ -378,6 +393,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             string? validatorAddress = null;
             string? other = null;
             string? caster = null;
+            string? site = null;
             if (remote != null && IPAddress.IsLoopback(remote))
             {
                 source = "loopback";
@@ -405,6 +421,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 else
                 {
                     other = address;
+                    site = RemoteIp.Site(remote);
                     source = "other " + (RemoteIp.Group(remote) ?? "unknown");
                     limit = _room.PerOtherSource;
                     budget = _otherBudget;
@@ -419,20 +436,30 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var now = _nowMs();
                 _bySource.TryGetValue(source, out var held);
                 var holds = held?.Count ?? 0;
+                List<Place>? atSite = null;
+                if (site != null) _bySite.TryGetValue(site, out atSite);
+                var siteIsFull = atSite?.Count >= _room.PerOtherIPv6Site;
                 if (holds >= limit)
                     closed = LongestIdle(held!, now);
+                else if (siteIsFull)
+                    closed = LongestIdle(atSite!, now);
                 else if (budget != null && budget.Held >= budget.Total)
                     // A source holding more than this one gives a place up; failing that, this source's own idle connection does.
                     closed = LongestIdleOfLargestSource(budget, holds, now) ?? (held == null ? null : LongestIdle(held, now));
-                if (closed == null && (holds >= limit || (budget != null && budget.Held >= budget.Total)))
+                if (closed == null && (holds >= limit || siteIsFull || (budget != null && budget.Held >= budget.Total)))
                     turnedAway = budget == _otherBudget || budget == null ? 0 : TurnedAwayToLogLocked(now);
                 else
                 {
                     if (closed != null) ReleaseLocked(closed);
 
-                    admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress, OtherAddress = other, CasterAddress = caster };
+                    admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress, OtherAddress = other, CasterAddress = caster, Site = site };
                     if (!_bySource.TryGetValue(source, out held)) _bySource[source] = held = new List<Place>();
                     held.Add(admitted);
+                    if (site != null)
+                    {
+                        if (!_bySite.TryGetValue(site, out atSite)) _bySite[site] = atSite = new List<Place>();
+                        atSite.Add(admitted);
+                    }
                     if (budget != null) budget.Held++;
                 }
             }
@@ -580,6 +607,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 held.Remove(place);
                 if (held.Count == 0) _bySource.Remove(place.Source);
             }
+            if (place.Site != null && _bySite.TryGetValue(place.Site, out var atSite))
+            {
+                atSite.Remove(place);
+                if (atSite.Count == 0) _bySite.Remove(place.Site);
+            }
             if (place.Budget != null) place.Budget.Held--;
         }
 
@@ -600,6 +632,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal string? CasterAddress;
             /// <summary>The address of a connection placed as another source's (not loopback); null otherwise.</summary>
             internal string? OtherAddress;
+            /// <summary>The IPv6 site (/48) of a connection placed as another source's; null for IPv4 and any other place.</summary>
+            internal string? Site;
             /// <summary>
             /// Its place is no longer the one its address has (a validator's address that lost the room, or another caller's
             /// address that gained it): it closes after the request it serves, or at the next read of the validators if that is sooner.

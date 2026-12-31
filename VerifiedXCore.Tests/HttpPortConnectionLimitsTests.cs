@@ -341,26 +341,81 @@ namespace VerifiedXCore.Tests
             Assert.Contains("(20 such", Lines().Last());
         }
 
+        /// <summary>
+        /// One IPv6 site has a small part of the port as well, whichever of its networks its connections come from and however busy it
+        /// keeps them: others are answered.
+        /// </summary>
+        [Fact]
+        public async Task One_IPv6_site_holds_a_small_part_of_the_ports_connections()
+        {
+            var limits = ApiLimits();
+            var (host, port) = await StartApiAsync(limits);
+            using var _ = host;
+            var networks = Enumerable.Range(0, Api.OtherTotal / Api.PerOtherSource).Select(i => $"2001:db8:5:{i:x}::1").ToList();
+
+            var held = await HoldAsync(port, networks, Api.PerOtherSource);
+            Eventually(() => held.Count(c => !Closed(c)) == Api.PerOtherIPv6Site, "One site holds its limit, and the rest of its connections are closed.");
+            Assert.Equal(Api.PerOtherIPv6Site, limits.Counts().Held);
+            foreach (var other in new[] { OutsiderIp, "2001:db8:6::1" })
+                Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, other));
+
+            // Within the site too, a connection with no request on it makes room for the next, from whichever network.
+            Assert.Equal("", await AskAsync(port, "2001:db8:5:ffff::1"));
+            Wait(IdleLongEnoughMs);
+            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, "2001:db8:5:ffff::1"));
+            Assert.Equal(Api.PerOtherIPv6Site + 2, limits.Counts().Held);
+            await StopAsync(host);
+        }
+
+        /// <summary>On every port: a site's places are given back, and a validator or caster in it has its own room beside them.</summary>
+        [Fact]
+        public void A_sites_connections_are_counted_on_every_port_and_given_back()
+        {
+            foreach (var (limits, room) in new[]
+            {
+                (new FrostConnectionLimits(() => Array.Empty<string>(), Now), new FrostConnectionLimits.Room()), // the FROST port's
+                (ApiLimits(), Api), (FrostConnectionLimits.ForPublicPort(Beacon, Now), Beacon), (FrostConnectionLimits.ForPublicPort(Arbiter, Now), Arbiter),
+            })
+            {
+                Assert.True(room.PerOtherSource < room.PerOtherIPv6Site && 4 * room.PerOtherIPv6Site <= room.OtherTotal);
+                List<FrostConnectionLimits.Place> Open() => Enumerable.Range(0, room.OtherTotal)
+                    .Select(i => limits.TryAdmit(IPAddress.Parse($"2001:db8:5:{i:x}::1"))).Where(p => p != null).ToList()!;
+                var held = Open();
+                Assert.Equal(room.PerOtherIPv6Site, held.Count);
+                foreach (var place in held) place.Dispose();
+                Assert.Equal(0, limits.Counts().Held);
+                Assert.Equal(room.PerOtherIPv6Site, Open().Count);
+            }
+
+            const string validator = "2001:db8:5:1::7", caster = "2001:db8:5:1::8";
+            Globals.BlockCasters = new ConcurrentBag<Peers> { Caster(caster) };
+            var api = ApiLimits(validator);
+            int Admitted(string ip, int count) => Enumerable.Range(0, count).Count(_ => api.TryAdmit(IPAddress.Parse(ip)) != null);
+            for (var i = 0; i < 100; i++) api.TryAdmit(IPAddress.Parse($"2001:db8:5:{i:x}::1"));
+            Assert.Equal(Api.PerValidator, Admitted(validator, Api.PerValidator + 5));
+            Assert.Equal(Api.PerCaster, Admitted(caster, Api.PerCaster + 5));
+        }
+
         // ── The beacon's file port ───────────────────────────────────────────────────────────────
 
-        private static readonly FrostConnectionLimits.Room Public = FrostConnectionLimits.PublicRoom;
+        private static readonly FrostConnectionLimits.Room Beacon = FrostConnectionLimits.BeaconRoom;
 
         private Task<(IHost Host, int Port)> StartBeaconAsync(FrostConnectionLimits limits) =>
             StartAsync<BeaconStartup>(options => BeaconServerFast.ConfigureKestrel(options, 0, limits));
 
         /// <summary>One source has a small part of the port, and others are answered; once every place is held, one that has not become a request makes room.</summary>
-        private async Task OneSourceHasAPart_AndAFullPortMakesRoom(Func<FrostConnectionLimits, Task<(IHost, int)>> start, string question)
+        private async Task OneSourceHasAPart_AndAFullPortMakesRoom(Func<FrostConnectionLimits, Task<(IHost, int)>> start, FrostConnectionLimits.Room room, string question)
         {
-            var limits = FrostConnectionLimits.ForPublicPort(Now);
+            var limits = FrostConnectionLimits.ForPublicPort(room, Now);
             var (host, port) = await start(limits);
             using var _ = host;
 
-            var held = await HoldAsync(port, new[] { OutsiderIp }, 2 * Public.PerOtherSource);
-            Eventually(() => held.Count(c => !Closed(c)) == Public.PerOtherSource, "One source holds its limit, and the rest of its connections are closed.");
+            var held = await HoldAsync(port, new[] { OutsiderIp }, 2 * room.PerOtherSource);
+            Eventually(() => held.Count(c => !Closed(c)) == room.PerOtherSource, "One source holds its limit, and the rest of its connections are closed.");
             Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, ValidatorIp, question));
 
-            await HoldAsync(port, Networks(Public.OtherTotal / Public.PerOtherSource), Public.PerOtherSource, HalfAHead);
-            Eventually(() => limits.Counts().Held == Public.OtherTotal, "Every place is held.");
+            await HoldAsync(port, Networks(room.OtherTotal / room.PerOtherSource), room.PerOtherSource, HalfAHead);
+            Eventually(() => limits.Counts().Held == room.OtherTotal, "Every place is held.");
             Assert.Equal("", await AskAsync(port, "192.0.2.4", question));
             Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, "127.0.0.1", question));
             Wait(IdleLongEnoughMs);
@@ -369,7 +424,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public Task The_beacons_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartBeaconAsync, "/data");
+        public Task The_beacons_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartBeaconAsync, Beacon, "/data");
 
         /// <summary>A long upload and a long download, the oldest connections of a source that then opens more than it may hold, both arrive whole.</summary>
         [Fact]
@@ -393,7 +448,7 @@ namespace VerifiedXCore.Tests
                     {
                         SmartContractUID = uid, AssetName = name, IPAdress = OutsiderIp, DownloadIPAddress = OutsiderIp, AssetExpireDate = TimeUtil.GetTimeForBeaconRelease(),
                     });
-                var limits = FrostConnectionLimits.ForPublicPort(Now);
+                var limits = FrostConnectionLimits.ForPublicPort(Beacon, Now);
                 var (host, port) = await StartBeaconAsync(limits);
                 using var _ = host;
 
@@ -412,11 +467,11 @@ namespace VerifiedXCore.Tests
                 // The same source opens all it may, and then as many again: each takes the place of one of the idle ones.
                 for (var round = 0; round < 2; round++)
                 {
-                    await HoldAsync(port, new[] { OutsiderIp }, Public.PerOtherSource);
-                    Eventually(() => limits.Counts().Held == Public.PerOtherSource, "The source is at its limit.");
+                    await HoldAsync(port, new[] { OutsiderIp }, Beacon.PerOtherSource);
+                    Eventually(() => limits.Counts().Held == Beacon.PerOtherSource, "The source is at its limit.");
                     Wait(IdleLongEnoughMs);
                 }
-                Assert.Equal((Public.PerOtherSource, 2), limits.Counts());
+                Assert.Equal((Beacon.PerOtherSource, 2), limits.Counts());
 
                 using var got = new MemoryStream();
                 await download.GetStream().CopyToAsync(got);
@@ -438,15 +493,17 @@ namespace VerifiedXCore.Tests
 
         // ── The arbiter's port ───────────────────────────────────────────────────────────────────
 
+        private static readonly FrostConnectionLimits.Room Arbiter = FrostConnectionLimits.ArbiterRoom;
+
         private Task<(IHost Host, int Port)> StartArbiterAsync(FrostConnectionLimits limits) =>
             StartAsync<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, 0, limits));
 
         [Fact]
-        public Task The_arbiters_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartArbiterAsync, "/");
+        public Task The_arbiters_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartArbiterAsync, Arbiter, "/");
 
         [Fact]
         public Task Only_a_connection_with_no_request_on_it_is_closed_to_make_room_at_the_arbiter() =>
-            OnlyAnIdleConnectionMakesRoom(StartArbiterAsync, FrostConnectionLimits.ForPublicPort(Now), Public, "/getsignedmultisig", "/");
+            OnlyAnIdleConnectionMakesRoom(StartArbiterAsync, FrostConnectionLimits.ForPublicPort(Arbiter, Now), Arbiter, "/getsignedmultisig", "/");
 
         // ── Every port ───────────────────────────────────────────────────────────────────────────
 
