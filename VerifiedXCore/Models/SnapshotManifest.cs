@@ -29,6 +29,12 @@ namespace VerifiedXCore.Models
 
         public SnapshotSlotStatus Status { get; set; } = SnapshotSlotStatus.Empty;
 
+        /// <summary>
+        /// A digest of each of the slot's tables, by tag, as the slot was marked valid with them; compared before a restore uses the
+        /// slot (StateSnapshotService). Null for a slot marked without them, which is used as before.
+        /// </summary>
+        public Dictionary<string, string>? RowDigests { get; set; }
+
         public DateTime UpdatedUtc { get; set; }
 
         /// <summary>Bumped when the snapshot layout/collection set changes; mismatched slots are rebuilt.</summary>
