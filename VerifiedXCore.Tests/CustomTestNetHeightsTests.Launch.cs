@@ -101,6 +101,40 @@ namespace VerifiedXCore.Tests
             return heights;
         }
 
+        /// <summary>Every setting of a new chain at once, at the values the launch check accepts, with this block 0 and the anchor of its membership chain. All of Globals is put back at the end.</summary>
+        internal sealed class AllLaunchSettings : IDisposable
+        {
+            private readonly CustomTestNetHeightsTests _prior = new();
+            internal Models.CasterMembershipRecord Anchor { get; }
+
+            internal AllLaunchSettings(string genesis)
+            {
+                try
+                {
+                    var heights = LaunchHeights();
+                    foreach (var (name, height) in heights)
+                        if (name == nameof(Globals.VbtcPrivacyDisableHeight)) Globals.VbtcPrivacyDisableHeight = height;
+                        else typeof(Globals).GetField(name)!.SetValue(null, height);
+                    Globals.ExpectedGenesisHash = genesis;
+                    Anchor = Services.CasterMembershipStore.BuildGenesisRecord(Services.CasterMembershipStore.GenesisBoundaryMargin);
+                    Globals.MembershipAnchorRecordHash = Anchor.RecordHash;
+                    Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(Anchor);
+                    Assert.Equal(heights, MainnetHeights());
+                    Assert.Empty(InvalidStarts(genesis, heights));
+                    Assert.Empty(LateRules(genesis, heights));
+                    Assert.Null(NoFirstSeats(genesis, heights));
+                    Assert.Null(NoFirstCommittee(genesis));
+                }
+                catch
+                {
+                    _prior.Dispose(); // nobody gets this object to put the settings back with
+                    throw;
+                }
+            }
+
+            public void Dispose() => _prior.Dispose();
+        }
+
         private static IEnumerable<string> InvalidStarts(string genesis, IReadOnlyDictionary<string, long> heights)
         {
             if (string.IsNullOrEmpty(genesis)) yield break;
