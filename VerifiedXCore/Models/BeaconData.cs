@@ -95,6 +95,10 @@ namespace VerifiedXCore.Models
         internal static List<BeaconData> OfContract(LiteDB.ILiteCollection<BeaconData> beacon, string smartContractUID) =>
             beacon.Find(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id).ToList();
 
+        /// <summary>What an address has announced of one contract, the first announced first.</summary>
+        internal static List<BeaconData> AnnouncedFrom(string ipAddress, string smartContractUID) => GetBeacon() is not { } beacon ? new()
+            : OfContract(beacon, smartContractUID).Where(x => x.IPAdress == ipAddress && x.SmartContractUID == smartContractUID).ToList(); // the index tells no upper case from lower
+
         public static List<BeaconData>? GetBeaconData()
         {
             try

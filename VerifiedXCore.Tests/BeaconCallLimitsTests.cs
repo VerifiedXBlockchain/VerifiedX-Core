@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.SignalR.Client;
+using VerifiedXCore.Beacon;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -197,6 +198,34 @@ namespace VerifiedXCore.Tests
             Assert.Equal("10.0.0.0", Assert.Single(BeaconData.GetBeaconData()!, r => r.NextOwnerReference == "r2").IPAdress);
             await host.StopAsync();
             host.Dispose();
+        }
+
+        /// <summary>The file server reads the rows of the contract a file is sent for, not every contract's: here another's row cannot be read at all.</summary>
+        [Fact]
+        public async Task AFileIsTaken_ByTheRowsOfItsOwnContract()
+        {
+            BeaconStartup.SaveArea = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(Globals.CustomPath, "beacon", "assets")).FullName + System.IO.Path.DirectorySeparatorChar;
+            using var files = new WebHostBuilder().UseKestrel(o => o.Listen(System.Net.IPAddress.Loopback, 0)).UseStartup<BeaconStartup>().Build();
+            await files.StartAsync();
+            var at = files.ServerFeatures.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.First();
+            foreach (var (uid, name) in new[] { ("aa:1", "f.bin"), ("aa:2", "g.bin") })
+                BeaconData.GetBeacon()!.InsertSafe(new BeaconData { SmartContractUID = uid, AssetName = name, IPAdress = Here, AssetExpireDate = TimeUtil.GetTimeForBeaconRelease() });
+            DbContext.DB_Beacon.GetCollection(DbContext.RSRV_BEACON_DATA).Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "bb:1", ["IPAdress"] = Here, ["AssetExpireDate"] = "no number" });
+
+            using var http = new System.Net.Http.HttpClient();
+            async Task<System.Net.HttpStatusCode> Send(string uid, string name)
+            {
+                using var form = new System.Net.Http.MultipartFormDataContent { { new System.Net.Http.ByteArrayContent(new byte[] { 1, 2, 3 }), "file", name } };
+                using var answer = await http.PostAsync($"{at}/upload/{uid}", form);
+                return answer.StatusCode;
+            }
+            Assert.Equal(System.Net.HttpStatusCode.OK, await Send("aa:1", "f.bin"));
+            Assert.Equal(3, new System.IO.FileInfo(System.IO.Directory.GetFiles(BeaconStartup.SaveArea, "f.bin", System.IO.SearchOption.AllDirectories).Single()).Length);
+            // Announced for another contract, in other letters, or by nobody.
+            foreach (var (uid, name) in new[] { ("aa:1", "g.bin"), ("AA:2", "g.bin"), ("cc:1", "f.bin") })
+                Assert.Equal(System.Net.HttpStatusCode.Forbidden, await Send(uid, name));
+            Assert.Single(System.IO.Directory.GetFiles(BeaconStartup.SaveArea, "*", System.IO.SearchOption.AllDirectories));
+            await files.StopAsync();
         }
 
         /// <summary>What a beacon's calls look up, they find by index, also in a store that was filled before it had one: other contracts' files cost them nothing.</summary>
