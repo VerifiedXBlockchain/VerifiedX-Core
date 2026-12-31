@@ -159,8 +159,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private const int LeastKeptKeys = 16; // fewer are read as quickly as their mark
         internal static int? LeastKeptKeysForTests;
         private const int MostKeyListSteps = 8_192;
-        /// <summary>The keys one operation keeps at most, of all vaults together: about 70 MB. A vault that no longer fits is read each time.</summary>
-        internal const int MostKeptKeys = 200_000;
+        /// <summary>The keys one operation keeps at most, of all vaults together: about 210 MB. A vault that no longer fits is read each time.</summary>
+        internal const int MostKeptKeys = 600_000;
         internal static int? MostKeptKeysForTests;
 
         /// <summary>
