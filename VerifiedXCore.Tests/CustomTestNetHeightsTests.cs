@@ -1350,7 +1350,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The height from which a payment booking spells its payment's id as the chain does: unset on testnet, Marigold's own on Marigold, and
-        /// on mainnet never after the height of bookings, whichever of the two a release sets.
+        /// on mainnet never after the height of bookings, whichever of the two a release sets. On both it is there by the height from which a
+        /// booking can carry a fee raise (SignedPaymentSettlesHeight): a release that sets that one for testnet sets this one no later.
         /// </summary>
         [Fact]
         public void PaymentsAreNamedExactly_FromAHeightOfTheirOwn_OnMainnetFromTheFirstBookingOn()
@@ -1361,6 +1362,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal((long.MaxValue, long.MaxValue), (Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight));
             StartTestnetNode(new Config.Config { TestNet = true });
             Assert.Equal((long.MaxValue, 307_500L), (Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight));
+            Assert.True(Globals.PaymentNamedExactlyHeight <= Globals.SignedPaymentSettlesHeight, $"set PaymentNamedExactlyTestnetHeight to {Globals.SignedPaymentSettlesHeight} or lower");
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetPaymentNamedExactlyHeight, Globals.PaymentNamedExactlyHeight);
             Assert.True(Globals.PaymentNamedExactlyHeight > Globals.CustomTestNetReportV4RulesHeight);
@@ -1373,6 +1375,7 @@ namespace VerifiedXCore.Tests
                 (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight) = (bookings, named);
                 Globals.ApplyNetworkHeights();
                 Assert.Equal((bookings, applied), (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight));
+                Assert.True(Globals.PaymentNamedExactlyHeight <= Globals.SignedPaymentSettlesHeight, $"{Globals.SignedPaymentSettlesHeight}");
             }
         }
 

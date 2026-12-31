@@ -724,9 +724,12 @@ namespace VerifiedXCore
 
         /// <summary>
         /// From this height a payment booking of a withdrawal request (versions 1 and 2) spells the id of its payment exactly as
-        /// the chain does, as one of a bridge exit (version 3) always does (BtcPaymentBooking.PaymentRefusal). A mempool and a
-        /// proposal apply the rule at every height; below this one a block is judged as before. On mainnet it starts no later than
-        /// bookings do (OrphanedPaymentBookingHeight). Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// the chain does, as one of a bridge exit (version 3) always does (BtcPaymentBooking.PaymentRefusal), and a fee raise it
+        /// carries names the withdrawal by the hash of its request and the UID of its vault, in capitals or not
+        /// (BtcPaymentBooking.SignedRaiseRefusal). A mempool and a proposal apply the rule at every height; below this one a block is
+        /// judged as before. On mainnet it starts no later than bookings do (OrphanedPaymentBookingHeight); on testnet, which took
+        /// bookings before this rule, set it no later than SignedPaymentSettlesHeight, from which a booking can carry a raise.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
         /// </summary>
         public static long PaymentNamedExactlyHeight = long.MaxValue;
         public const long PaymentNamedExactlyTestnetHeight = long.MaxValue;
