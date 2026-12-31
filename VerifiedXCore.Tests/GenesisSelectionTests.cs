@@ -269,6 +269,43 @@ namespace VerifiedXCore.Tests
             Assert.Null(BlockchainData.GetBlockByHeight(0));
         }
 
+        /// <summary>
+        /// Balances of blocks that are not stored stop the start: block 0 would be added to them. The message says to keep the folder, nothing in it is
+        /// changed, and no config database is made by a start that stops. A new folder starts, and so does this one where no genesis is selected.
+        /// </summary>
+        [Fact]
+        public async Task BalancesWithoutTheirBlocks_StopTheStart_AndTheFolderIsLeftAsItIs()
+        {
+            var block = Genesis();
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "first account", Balance = 999M });
+            Close();
+            var config = Path.Combine(GetPathUtility.GetDatabasePath(), ConfigFile);
+            File.Delete(config);
+            Globals.ExpectedGenesisHash = block.Hash;
+            for (var i = 0; i < 2; i++)
+            {
+                var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
+                Assert.Contains("rsrvastatetrei.db", error.Message);
+                Assert.Contains(block.Hash, error.Message);
+                Assert.Contains("keep this one", error.Message);
+                Assert.False(File.Exists(config));
+            }
+            Globals.ExpectedGenesisHash = "";
+            Open();
+            Assert.Equal(999M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+            Close();
+
+            Globals.CustomPath = Path.Combine(_root, "new") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(Globals.CustomPath);
+            Globals.ExpectedGenesisHash = block.Hash;
+            Open();
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false, blockDownloads: true));
+            Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+            Close();
+            Open(); // with its block stored the same balances are this chain's
+            Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+        }
+
         // ── The config database, which lies beside the block store and names no chain by itself ──────────────────
 
         private const string ConfigFile = "rsrvconfig.db";

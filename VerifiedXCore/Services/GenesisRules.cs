@@ -67,6 +67,23 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // The balances outlive the block store the same way. Block 0 adds its payments to what is there, so on them the node
+        // would count another chain's balances as this one's. Every block is stored before its balances are.
+        internal static string? BalancesRefusal()
+        {
+            if (!Selected) return null;
+            var file = DbContext.FileNameOf(DbContext.DB_AccountStateTrei);
+            try
+            {
+                if (BlockData.GetBlocks().LongCount() > 0 || StateData.GetAccountStateTrei().LongCount() == 0) return null;
+                return $"{file} holds balances and there are no blocks they come from. Expected block 0 {Globals.ExpectedGenesisHash}. Start with a new database folder and keep this one: the keys of this wallet are in it.";
+            }
+            catch (Exception ex)
+            {
+                return $"Cannot read {file}. {ex.Message}";
+            }
+        }
+
         internal const string ConfigChainCollection = "rsrv_config_chain";
 
         /// <summary>The one row of the config database that says which chain it is used with, by the hash of that chain's block 0.</summary>

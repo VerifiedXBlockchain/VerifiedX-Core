@@ -322,24 +322,23 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             DB = Open(path + RSRV_DB_NAME, mapper);
-            if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
-            {
-                DB.Dispose();
-                throw new Services.GenesisRules.WrongChainException(why);
-            }
+            StopIf(Services.GenesisRules.StoreRefusal(allowEmpty: true), DB);
+            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
+            StopIf(Services.GenesisRules.BalancesRefusal(), DB, DB_AccountStateTrei);
+            // Opened last of the three: a start that stops before leaves no new, empty one, which the next start would take for this node's record.
             DB_Config = Open(path + RSRV_DB_CONFIG);
-            if (Services.GenesisRules.ConfigRefusal() is { } configOfAnother)
+            StopIf(Services.GenesisRules.ConfigRefusal(), DB, DB_AccountStateTrei, DB_Config);
+            static void StopIf(string? why, params LiteDatabase[] opened)
             {
-                DB_Config.Dispose();
-                DB.Dispose();
-                throw new Services.GenesisRules.WrongChainException(configOfAnother);
+                if (why == null) return;
+                foreach (var db in opened) db.Dispose();
+                throw new Services.GenesisRules.WrongChainException(why);
             }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);
             DB_AssetQueue = Open(path + RSRV_DB_ASSET_QUEUE);
             DB_WorldStateTrei = Open(path + RSRV_DB_WSTATE_TREI);
-            DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
             DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
             DB_Wallet = Open(path + RSRV_DB_WALLET_NAME);
             DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
