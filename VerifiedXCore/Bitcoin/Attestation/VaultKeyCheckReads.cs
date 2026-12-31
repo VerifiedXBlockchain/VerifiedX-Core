@@ -20,6 +20,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly ConcurrentDictionary<(string Uid, bool Stranded), Entry<List<VaultDepositScriptRow>>> ByVault = new();
             public readonly ConcurrentDictionary<(string Uid, bool Newest), Entry<VaultDepositScriptRow>> Ends = new();
             public readonly ConcurrentDictionary<string, (LiteDatabase Db, long Scripts, long All, long Commits)> Watched = new(StringComparer.Ordinal);
+            public readonly ConcurrentDictionary<string, Entry<OutputKey?>> Outputs = new(StringComparer.Ordinal);
+            public readonly ConcurrentDictionary<string, Entry<HashSet<string>>> Scripts = new(StringComparer.Ordinal);
             public volatile bool Closed;
         }
 
@@ -47,6 +49,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _owned.ByVault.Clear();
                 _owned.Ends.Clear();
                 _owned.Watched.Clear();
+                _owned.Outputs.Clear();
+                _owned.Scripts.Clear();
                 if (ReferenceEquals(_scope.Value, _owned)) _scope.Value = null;
             }
         }
@@ -82,6 +86,58 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = Read(db);
             if ((stranded || rows.Count != 0) && !scope.Closed) scope.ByVault[(uid, stranded)] = new(stamp, rows);
             return rows;
+        }
+
+        // An output can be asked about by several vaults. Keep the actual spelling of both fields:
+        // membership uses the store's vault comparison, but change also asks for an exact vault id.
+        internal sealed record OutputKey(string Script, string Vault);
+
+        private static Stamp ScriptStamp(LiteDatabase db) =>
+            new(db, BtcAttestStore.AllKeysVersion, BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits);
+
+        internal static bool HasOutputAnswer(string script, LiteDatabase db) =>
+            Current is { } scope && scope.Outputs.TryGetValue(script.ToLowerInvariant(), out var saved) && saved.At == ScriptStamp(db);
+
+        internal static OutputKey? AtOutput(string? script, LiteDatabase db, bool asListed = false)
+        {
+            if (script == null || script.Length == 0 && !asListed) return null;
+            var scope = Current;
+            var at = ScriptStamp(db);
+            var id = script.ToLowerInvariant();
+            if (scope != null && scope.Outputs.TryGetValue(id, out var saved) && saved.At == at) return saved.Value;
+            // A list compares even the empty string. A direct ScriptRow lookup always skips it.
+            var row = id.Length == 0 ? db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindById(id)
+                : BtcAttestStore.ScriptRow(id, db);
+            var answer = row is { } key ? new OutputKey(key.ScriptHex, key.SmartContractUID) : null;
+            if (scope is { Closed: false }) scope.Outputs[id] = new(at, answer);
+            return answer;
+        }
+
+        /// <summary>Reuse a complete list if this pass has it. For many outputs, ask the vault index
+        /// only as far as the number of scripts still unknown. Read the list if it is shorter.</summary>
+        internal static HashSet<string>? ListedScripts(string uid, LiteDatabase db, int unknown = 0)
+        {
+            var scope = Current;
+            var at = ScriptStamp(db);
+            if (scope != null && scope.Scripts.TryGetValue(uid, out var saved) && saved.At == at) return saved.Value;
+            IReadOnlyList<VaultDepositScriptRow> rows;
+            if (scope != null && scope.ByVault.TryGetValue((uid, false), out var all) && all.At == At(db, uid))
+                rows = all.Value;
+            else
+            {
+                if (unknown <= 1 || db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                    .Query().Where(k => k.SmartContractUID == uid).Select("{ SmartContractUID }")
+                    .Offset(unknown - 1).Limit(1).ToList().Count != 0) return null;
+                rows = BtcAttestStore.ScriptRowsForVault(uid, db);
+                // A later change calculation needs the exact id, even when the names compare equal.
+                if (scope is { Closed: false })
+                    foreach (var key in rows)
+                        if (!string.IsNullOrEmpty(key.ScriptHex) && key.ScriptHex == key.ScriptHex.ToLowerInvariant())
+                            scope.Outputs[key.ScriptHex] = new(at, new OutputKey(key.ScriptHex, key.SmartContractUID));
+            }
+            var scripts = rows.Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (scope is { Closed: false }) scope.Scripts[uid] = new(at, scripts);
+            return scripts;
         }
 
         private static VaultDepositScriptRow? End(string? uid, bool newest)

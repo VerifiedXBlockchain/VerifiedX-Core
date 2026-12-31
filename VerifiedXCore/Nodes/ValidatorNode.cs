@@ -725,7 +725,7 @@ namespace VerifiedXCore.Nodes
                 {
                     var mempool = TransactionData.GetPool();
 
-                    if (mempool.Count() != 0)
+                    if (TransactionData.PoolHasMoreThan(mempool, 0))
                     {
                         var txFound = mempool.FindOne(x => x.Hash == transaction.Hash);
                         if (txFound == null)
@@ -784,8 +784,6 @@ namespace VerifiedXCore.Nodes
                         }
                         else
                         {
-                            taken = true;
-                            //TODO Add this to also check in-mem blocks
                             var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
                             if (isCraftedIntoBlock)
                             {
@@ -799,6 +797,7 @@ namespace VerifiedXCore.Nodes
                                     //delete failed
                                 }
                             }
+                            return "AIMP";
                         }
                     }
                     else

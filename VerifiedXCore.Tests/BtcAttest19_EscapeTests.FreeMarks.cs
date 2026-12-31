@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             Assert.True(db.BeginTrans());
             try
             {
-                Assert.Single(db.GetCollection<BtcAttestStore.KeyCoinRow>(BtcAttestStore.KeyCoins).FindAll());
+                Assert.Single(db.GetCollection<BtcAttestStore.KeyCoinRow>(BtcAttestStore.KeyCoins).FindAll(), r => r.ScriptHex == script); // beside the vault's mark
                 Assert.Equal(2, BtcAttestStore.FreeCoinsOf(uid).Count);
                 var marks = 0;
                 reads.BeforeQuery = read =>

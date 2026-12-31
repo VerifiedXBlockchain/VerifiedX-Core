@@ -1033,6 +1033,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return null;
             }
 
+            // A withdrawal can name any key, even one whose listing covered no block. A first
+            // key without recorded holders still asks its contract, which can change independently.
+            private sealed class VaultHolders
+            {
+                public readonly HashSet<string> Recorded = new(StringComparer.Ordinal);
+                public HashSet<string>? Contracts;
+                public bool LargeList;
+            }
+
+            private Dictionary<string, VaultHolders>? _vaults;
+
+            internal static bool HoldsIn(string vault, string address, LiteDatabase db)
+            {
+                if (string.IsNullOrEmpty(vault)) return false;
+                if (Shared(db)?._vaults is { } vaults)
+                {
+                    if (!vaults.TryGetValue(vault, out var names)) return false;
+                    if (names.Recorded.Contains(address)) return true;
+                    // HoldersToKeep omits long names and non-addresses in oversized lists.
+                    if (address.Length <= FrostDkgAttestation.MaxNameChars && (!names.LargeList || AddressValidateUtility.IsAddressAmongNames(address)))
+                        return names.Contracts?.Any(uid => Holders(new VaultDepositScriptRow { SmartContractUID = uid }).Contains(address)) == true;
+                }
+                var rows = ReferenceEquals(db, BtcAttestStore.Db) ? VaultKeyCheckReads.Rows(vault) : BtcAttestStore.ScriptRowsForVault(vault, db);
+                return rows.Any(key => Holders(key).Contains(address));
+            }
+
             private sealed class Slot
             {
                 public KeyHolderIndex? Index;
@@ -1079,7 +1105,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 try
                 {
-                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version, db);
                     if (!writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight))
                         Volatile.Write(ref slot.Index, index);
                     return index;
@@ -1094,8 +1120,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version, LiteDatabase? db = null)
             {
+                var vaults = db == null ? null : new Dictionary<string, VaultHolders>(StringComparer.Create(db.Collation.Culture, db.Collation.SortOptions));
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
@@ -1109,19 +1136,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0)
                         due.TryAdd(NextKeyHex(key), key.SmartContractUID);
                     var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
-                    if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
+                    VaultHolders? names = null;
+                    if (vaults != null && !string.IsNullOrEmpty(key.SmartContractUID) && !vaults.TryGetValue(key.SmartContractUID, out names))
+                        vaults[key.SmartContractUID] = names = new VaultHolders();
                     if (key.Holders is not { Count: > 0 })
                     {
-                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
+                        if (names != null) (names.Contracts ??= new(StringComparer.Ordinal)).Add(key.SmartContractUID);
+                        if (span.First <= span.Last) fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
                         continue;
                     }
+                    if (names != null && key.Holders.Count > FrostDkgAttestation.MaxParticipants) names.LargeList = true;
                     var start = holders.Count;
                     foreach (var holder in HoldersToKeep(key.Holders))
                     {
+                        names?.Recorded.Add(holder);
+                        if (span.First > span.Last) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         holders.Add(spans);
                     }
-                    recorded.Add((span, start, holders.Count));
+                    if (span.First <= span.Last) recorded.Add((span, start, holders.Count));
                 }
 
                 recorded.Sort(static (a, b) => Span.ByFirst(a.Span, b.Span));
@@ -1141,6 +1174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _fromContract = fromContract.ToArray(),
                     _contractOrder = Enumerable.Range(0, fromContract.Count)
                         .OrderBy(i => fromContract[i].Span.First).ToArray(),
+                    _vaults = vaults,
                     _due = due,
                     _version = version,
                 };

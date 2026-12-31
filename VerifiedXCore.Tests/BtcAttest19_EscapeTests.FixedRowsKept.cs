@@ -116,6 +116,7 @@ namespace VerifiedXCore.Tests
         private static string Said(VaultFixedRows rows) => Json(new
         {
             rows.Count, rows.Transactions, rows.CoinsNamed, rows.Bytes, Fees = rows.SweepFees(false), AtCeiling = rows.SweepFees(true), Keys = rows.SweptKeys.OrderBy(k => k, StringComparer.Ordinal), All = rows.All(),
+            Payments = rows.PaymentsByKey() is { } sums ? new { Keys = sums.Keys.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => new { k.Key, k.Value.Exit, Values = k.Value.Values() }), Others = rows.Others(sums) } : null,
         });
 
         /// <summary>

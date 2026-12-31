@@ -97,7 +97,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (++tried > room) break;
                         steps++;
                         RowsWalkedForTests++;
-                        if (PaidOutput(row, payment.Outputs, payment.InputSats, _height, null, match.OwnScripts, atLeastItsOwn: false) != null) return (row.Ref, tried);
+                        if (PaidOutput(row, payment.Outputs, payment.InputSats, _height, null, match._ownDestinations, atLeastItsOwn: false) != null) return (row.Ref, tried);
                     }
                     return (null, tried);
                 }
@@ -140,7 +140,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             public readonly KeptPaymentsCache.KeptSet Set;
-            public readonly HashSet<string> OwnScripts;
+            private readonly HashSet<string> _ownDestinations;
             private readonly Dictionary<string, AtAddress> _byScript;
             /// <summary>The payments to a held row's address, claimed and dropped ones too, by Bitcoin height and transaction: where each is in the set.</summary>
             public readonly int[] Order;
@@ -153,12 +153,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private int? _units;
             private readonly int _held;
 
-            public HeldMatch(IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts, long height, KeptPaymentsCache.PaidToOwn? own = null)
+            public HeldMatch(string vault, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, long height, LiteDB.LiteDatabase? db, KeptPaymentsCache.PaidToOwn? own = null)
             {
-                (Set, OwnScripts, _own, _held) = (set, ownScripts, own ?? new KeptPaymentsCache.PaidToOwn(ownScripts), held.Count);
+                (Set, _held) = (set, held.Count);
+                _own = own ?? new KeptPaymentsCache.PaidToOwn(scripts => OutputScripts(vault, scripts, db));
+                _ownDestinations = OutputScripts(vault, held.Select(r => r.DestinationScriptHex), db);
                 _byScript = held.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex))
                     .OrderBy(r => r.Ref, StringComparer.Ordinal).GroupBy(r => r.DestinationScriptHex!, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => new AtAddress(g.ToList(), ownScripts, height), StringComparer.OrdinalIgnoreCase);
+                    .ToDictionary(g => g.Key, g => new AtAddress(g.ToList(), _ownDestinations, height), StringComparer.OrdinalIgnoreCase);
                 var pays = new List<(int At, int First, AtAddress Rows, (long Amount, long Sats)[] Outputs)>();
                 foreach (var (script, rows) in _byScript)
                     foreach (var (at, first, outputs) in KeptPaymentsCache.PaidTo(set, script)) pays.Add((at, first, rows, outputs));

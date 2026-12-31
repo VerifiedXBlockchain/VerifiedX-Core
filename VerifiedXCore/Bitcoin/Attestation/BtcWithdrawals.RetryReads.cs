@@ -1329,8 +1329,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The settlement asks whether the row's destination is its own vault's (Settle): on the scripts the pass has, as no key
             // is written by it, not on every key row read again once the pass's reads are closed.
             var outer = _settlingScripts;
-            _settlingScripts = string.IsNullOrEmpty(row.SmartContractUID) || RetryReadsOf(row.SmartContractUID, db) == null ? null
-                : (row.SmartContractUID, db, OwnScriptsOf(row.SmartContractUID, db), BtcAttestStore.ScriptsVersion);
+            _settlingScripts = KnownScripts(row.SmartContractUID, db) is { } scripts
+                ? (row.SmartContractUID, db, scripts, BtcAttestStore.ScriptsVersion) : null;
             try { SettleInPassKeeping(row, db, settle); }
             finally { _settlingScripts = outer; }
         }

@@ -352,6 +352,7 @@ namespace VerifiedXCore.P2P
         #region Receive Block - Receives Block and then Broadcast out.
         public async Task<bool> ReceiveBlockVal(Block nextBlock)
         {
+            var arrived = Environment.TickCount64;
             try
             {
                 // HAL-048 Fix: Re-enable SignalRQueue protection with block size-based cost calculation
@@ -423,10 +424,13 @@ namespace VerifiedXCore.P2P
                             if (!BlockcasterNode.StageGossipOrWithdrawPin(nextBlock, IP))
                                 return false;
 
-                            await Task.Delay(2000);
+                            using (StagedBlockArrival.Count(nextBlock, IP, arrived))
+                            {
+                                await BlockProcessingDelay.WaitAsync(2000).ConfigureAwait(false);
 
-                            if (Globals.LastBlock.Height < nextBlock.Height)
-                                await BlockValidatorService.ValidateBlocks();
+                                if (Globals.LastBlock.Height < nextBlock.Height)
+                                    await BlockValidatorService.ValidateBlocks();
+                            }
 
                             if (nextHeight == currentHeight)
                             {

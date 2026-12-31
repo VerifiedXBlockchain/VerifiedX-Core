@@ -49,8 +49,8 @@
         /// <summary>
         /// How long a transaction that was not taken keeps its place among its address's <see cref="TxSemaphore"/>, from when it was begun: as long
         /// as an answer is held at most. That hold runs from a call's arrival, so of many calls open at once the later ones had waited theirs out
-        /// when they got a place, and the places passed from one refused transaction to the next without a pause. A transaction that is taken, or
-        /// that waits here already, gives its place back at once. No call is turned away or answered later for this: the others wait, as before.
+        /// when they got a place, and the places passed from one refused transaction to the next without a pause. A new transaction that is
+        /// taken gives its place back at once. No call is turned away or answered later for this: the others wait, as before.
         /// </summary>
         public static readonly int RefusedPlaceMs = DelayFor(MaxDelayLevel);
 
@@ -59,6 +59,10 @@
         /// are judged than it has places. For at most so long: other work can hold the block lock too, and an honest peer's places come back then.
         /// </summary>
         public const int RefusedPlaceBlockMs = 30_000;
+
+        /// <summary>Looking up a transaction already here is cheap. Give the next call a short pause from the
+        /// start of that look-up, with no extra wait beside a block and no delay to the answer itself.</summary>
+        public const int KnownPlaceMs = 125;
 
         // Allow 25 concurrent TX validations for better throughput (increased from 3 to handle batch broadcasts)
         public readonly SemaphoreSlim TxSemaphore = new SemaphoreSlim(25, 25);

@@ -22,15 +22,13 @@ namespace VerifiedXCore.Tests
                 var noted = Enumerable.Range(0, random.Next(201)).Select(_ => Value(random)).ToList();
                 var other = Enumerable.Range(0, random.Next(151)).Select(_ => Value(random))
                     .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).ToList();
-                var key = new VaultFixedRows.ByKey();
-                foreach (var sats in noted) key.Add(false, sats);
-                key.Finish();
+                var key = VaultFixedRows.ByKey.Of(noted.Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).ToList());
                 var expected = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other), rate).ToArray();
                 Assert.Equal(expected, key.Sweeps(other).ToArray());
 
                 var coins = Enumerable.Range(0, additions.Next(201)).Select(_ => Value(additions))
                     .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).OrderByDescending(s => s).ToArray();
-                var free = VaultFixedRows.ByKey.OfFree(coins.ToList());
+                var free = VaultFixedRows.ByKey.Of(coins.ToList());
                 var together = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other).Concat(coins), rate);
                 Assert.Equal(together.ToArray(), free.Sweeps(other, key).ToArray());
             }
@@ -71,7 +69,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ANewPaymentSharingAnInputOnlyOpensThePaymentsTiedToIt()
+        public async Task ANewPaymentSharingAnInputIsTheOnlyOneOpened()
         {
             using var heights = new FixedRowHeights();
             await Start();
@@ -98,7 +96,7 @@ namespace VerifiedXCore.Tests
             VaultFixedRows.OpenedForTests = () => opened++;
             try { Assert.Equal(expected, Fees(true)); }
             finally { VaultFixedRows.OpenedForTests = null; }
-            Assert.Equal(4, opened);
+            Assert.Equal(1, opened); // of those it is tied to, only what is known of the coin it names is looked at
         }
 
         [Fact]
