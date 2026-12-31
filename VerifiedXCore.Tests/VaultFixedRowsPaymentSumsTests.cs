@@ -144,7 +144,11 @@ namespace VerifiedXCore.Tests
             var (compared, shared, summed) = (0, 0, 0);
             for (var step = 0; step < 2_500; step++)
             {
-                if (random.Next(3) != 0) kept = kept.Copy(); // somebody has these
+                if (random.Next(3) != 0) // somebody has these, and asks them first once the copy has gone on
+                {
+                    if (step % 5 == 0) handedOut.Enqueue((kept, Text(FromNone(kept))));
+                    kept = kept.Copy();
+                }
                 var (reference, now) = history.Step();
                 kept.Set(reference, now);
                 if (history.Rows.Count > Math.Min(60, 4 + coins / 2)) foreach (var row in history.Rows.Keys.OrderBy(_ => random.Next()).Take(history.Rows.Count / 2).ToList()) { kept.Set(row, null); history.Rows.Remove(row); }
