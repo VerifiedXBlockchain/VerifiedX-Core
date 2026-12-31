@@ -144,11 +144,14 @@ namespace VerifiedXCore.Services
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
             // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
             // latest registration or heartbeat does (chain data, read the way the operator declarations are).
-            // A row that a block above the tip wrote does not say what it was before: its declarations up to the tip do.
+            // Of the rows a block above the tip wrote, one public again names that block; one that is S3C was public before only if its
+            // last declaration up to the tip says so.
             var rows = set != null ? ValidatorSeats.AllRows(db).ToList() : new List<ValidatorSeatRow>();
-            var asked = set != null ? rows.Where(r => r.LastSignOfLifeHeight > tip).Select(r => r.Address).ToList() : funded;
-            var s3c = set == null || asked.Count > 0 ? DeclaredS3C(tip, asked) : new HashSet<string>(StringComparer.Ordinal);
-            s3c.UnionWith(rows.Where(r => r.IsS3C && r.LastSignOfLifeHeight <= tip).Select(r => r.Address));
+            var asked = set != null ? rows.Where(r => r.IsS3C && r.LastSignOfLifeHeight > tip).Select(r => r.Address).ToList() : funded;
+            var declared = asked.Count > 0 ? DeclaredS3C(tip, asked) : new Dictionary<string, bool>();
+            var s3c = new HashSet<string>(set != null
+                ? rows.Where(r => r.PublicSinceHeight > tip || (r.IsS3C && declared.GetValueOrDefault(r.Address, true))).Select(r => r.Address)
+                : declared.Where(d => d.Value).Select(d => d.Key), StringComparer.Ordinal);
             var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
             var operators = OperatorAlarms(tip, waiting, members, n);
@@ -166,10 +169,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The addresses among <paramref name="candidates"/> whose latest registration or heartbeat in the sign-of-life window
-        /// declared them S3C (a transaction without the flag leaves the last one standing).
+        /// What the latest registration or heartbeat of each of <paramref name="candidates"/> in the sign-of-life window declared: S3C or
+        /// not (a transaction without the flag leaves the last one standing). One that declared neither there is left out.
         /// </summary>
-        private static HashSet<string> DeclaredS3C(long tip, IEnumerable<string> candidates)
+        private static Dictionary<string, bool> DeclaredS3C(long tip, IEnumerable<string> candidates)
         {
             var wanted = new HashSet<string>(candidates, StringComparer.Ordinal);
             var latest = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -190,7 +193,7 @@ namespace VerifiedXCore.Services
                 });
                 if (declared is bool s3c) latest[tx.FromAddress] = s3c;
             }
-            return new HashSet<string>(latest.Where(kv => kv.Value).Select(kv => kv.Key), StringComparer.Ordinal);
+            return latest;
         }
 
         /// <summary>

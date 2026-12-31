@@ -127,6 +127,15 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(("applied", last), asked[^1]);
             }
             Transaction Beat(V v, bool isS3C = false) => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C);
+            Transaction BeatThatSaysNothing(V v)
+            {
+                var tx = Beat(v);
+                var data = JObject.Parse(tx.Data);
+                Assert.True(data.Remove("IsS3C"));
+                tx.Data = data.ToString(Newtonsoft.Json.Formatting.None);
+                tx.Build();
+                return tx;
+            }
 
             await Apply(BondRule);
             await Apply(BondRule + 1);
@@ -136,9 +145,13 @@ namespace VerifiedXCore.Tests
             Globals.SeatSuspendBlocks = 300;
             await Changes(560, 11, 11, Heartbeats(_old.Take(8)));
             await Changes(Seats, 8, 3, Beat(_old[0]));                                              // eight sit; the ninth and the two after them wait
+            await Changes(620, 8, 3, Beat(_old[8]), Beat(_old[0]));
             await Changes(650, 8, 2, Beat(_old[8], isS3C: true), Beat(_old[0]));                    // one goes S3C
             await Changes(660, 8, 2, Beat(_old[8], isS3C: true), Beat(_old[0]));                    // and says so again
-            await Changes(670, 8, 3, Beat(_old[8]), Beat(_old[0]));                                 // and is public again
+            await Changes(700, 8, 2);
+            await Changes(800, 8, 2);
+            await Changes(870, 8, 2, BeatThatSaysNothing(_old[8]), Beat(_old[0]));                  // its declaration is older than the window: it still is
+            await Changes(880, 8, 3, Beat(_old[8]), Beat(_old[0]));                                 // and is public again
         }
 
         /// <summary>While the state is replayed, by a rebuild from the first block or from a snapshot, it is not the chain's yet: no notice and no alarm.</summary>
