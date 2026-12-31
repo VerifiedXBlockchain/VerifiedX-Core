@@ -287,7 +287,7 @@ namespace VerifiedXCore.Tests
                 var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
                 Assert.Contains("rsrvastatetrei.db", error.Message);
                 Assert.Contains(block.Hash, error.Message);
-                Assert.Contains("keep this one", error.Message);
+                Assert.Contains("Keep this folder", error.Message);
                 Assert.False(File.Exists(config));
             }
             Globals.ExpectedGenesisHash = "";
@@ -304,6 +304,52 @@ namespace VerifiedXCore.Tests
             Close();
             Open(); // with its block stored the same balances are this chain's
             Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+        }
+
+        public static System.Collections.Generic.IEnumerable<object[]> StateOfTheChain() => StateSnapshotService.CommittedTags.Select(t => new object[] { t });
+
+        /// <summary>The same for all else the blocks made that every node of a chain has the same: contracts, bonds, seats, votes and what was reported of Bitcoin.</summary>
+        [Theory]
+        [MemberData(nameof(StateOfTheChain))]
+        public void StateWithoutItsBlocks_StopsTheStart(string tag)
+        {
+            var (_, db, collection) = StateSnapshotService.CommittedSources.Single(s => s.Tag == tag);
+            var id = db()!.GetCollection(collection).Insert(new LiteDB.BsonDocument { ["_id"] = tag is "btcscript" or "btccoin" or "btcpay" ? "a row" : 7_000_000 });
+            var file = DbContext.FileNameOf(db()!);
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+            var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
+            foreach (var text in new[] { file, collection, Here, "Keep this folder" }) Assert.Contains(text, error.Message);
+
+            Globals.ExpectedGenesisHash = "";
+            Open();
+            Assert.NotNull(db()!.GetCollection(collection).FindById(id));
+        }
+
+        /// <summary>
+        /// A node whose config database is missing makes a new one as the last of its stores. A start that ends before that, on a store it cannot
+        /// open or on one that belongs to another chain, leaves none: the next start still counts the record of what was signed as lost.
+        /// </summary>
+        [Theory]
+        [InlineData("rsrvwaldata.db")]
+        [InlineData("rsrvpeersdata.db")]
+        [InlineData("rsrvdnr.db")]
+        [InlineData("rsrvsnapshot.db")]
+        public void AStartThatEndsEarly_MakesNoConfigDatabase(string held)
+        {
+            Close();
+            var folder = GetPathUtility.GetDatabasePath();
+            File.Delete(Path.Combine(folder, ConfigFile));
+            using (new FileStream(Path.Combine(folder, held), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Assert.ThrowsAny<Exception>(Open);
+            foreach (var (_, db) in DbContext.Stores()) db.Dispose(); // the process ends
+            Assert.False(File.Exists(Path.Combine(folder, ConfigFile)));
+
+            Open();
+            Assert.False(DbContext.ConfigExistedAtOpen);
+            Close();
+            Open();
+            Assert.True(DbContext.ConfigExistedAtOpen);
         }
 
         // ── The config database, which lies beside the block store and names no chain by itself ──────────────────

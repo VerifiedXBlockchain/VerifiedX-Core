@@ -326,10 +326,14 @@ namespace VerifiedXCore.Data
             DB = Open(path + RSRV_DB_NAME, mapper);
             StopIf(Services.GenesisRules.StoreRefusal(allowEmpty: true), DB);
             DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
-            StopIf(Services.GenesisRules.BalancesRefusal(), DB, DB_AccountStateTrei);
-            // Opened last of the three: a start that stops before leaves no new, empty one, which the next start would take for this node's record.
-            DB_Config = Open(path + RSRV_DB_CONFIG);
-            StopIf(Services.GenesisRules.ConfigRefusal(), DB, DB_AccountStateTrei, DB_Config);
+            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
+            StopIf(Services.GenesisRules.StateRefusal(), DB, DB_AccountStateTrei, DB_SmartContractStateTrei, DB_BtcAttest);
+            if (ConfigExistedAtOpen)
+            {
+                DB_Config = Open(path + RSRV_DB_CONFIG);
+                StopIf(Services.GenesisRules.ConfigRefusal(), DB, DB_AccountStateTrei, DB_SmartContractStateTrei, DB_BtcAttest, DB_Config);
+            }
             static void StopIf(string? why, params LiteDatabase[] opened)
             {
                 if (why == null) return;
@@ -341,7 +345,6 @@ namespace VerifiedXCore.Data
             DB_Assets = Open(path + RSRV_DB_ASSETS);
             DB_AssetQueue = Open(path + RSRV_DB_ASSET_QUEUE);
             DB_WorldStateTrei = Open(path + RSRV_DB_WSTATE_TREI);
-            DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
             DB_Wallet = Open(path + RSRV_DB_WALLET_NAME);
             DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
             DB_Peers = Open(path + RSRV_DB_PEERS_NAME);
@@ -364,7 +367,6 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
             Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 
@@ -482,6 +484,13 @@ namespace VerifiedXCore.Data
             DB_DST.Pragma("UTC_DATE", true);
 
             MigrateLegacyAssetTypeNames();
+
+            // One that was missing is made last. A start that ends before leaves none, and the next one still knows that what this node signed is lost.
+            if (!ConfigExistedAtOpen)
+            {
+                DB_Config = Open(path + RSRV_DB_CONFIG);
+                StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
+            }
         }
 
         /// <summary>

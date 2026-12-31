@@ -67,16 +67,29 @@ namespace VerifiedXCore.Services
             }
         }
 
-        // The balances outlive the block store the same way. Block 0 adds its payments to what is there, so on them the node
-        // would count another chain's balances as this one's. Every block is stored before its balances are.
-        internal static string? BalancesRefusal()
+        private static bool NoBlocks() => IsEmpty(DbContext.DB, DbContext.RSRV_BLOCKS);
+
+        private static bool IsEmpty(LiteDB.LiteDatabase db, string collection) =>
+            db.GetCollection(collection).Query().Select("$._id").Limit(1).ToList().Count == 0;
+
+        // What the blocks made of the state outlives the block store the same way. Block 0 adds its payments to what is there, so on
+        // it the node would count another chain's balances, contracts and bonds as this one's. Every block is stored before its state
+        // is. Asked are the collections every node of a chain has the same (the checkpoints' state commitment).
+        internal static string? StateRefusal()
         {
             if (!Selected) return null;
-            var file = DbContext.FileNameOf(DbContext.DB_AccountStateTrei);
+            var file = "the block store";
             try
             {
-                if (BlockData.GetBlocks().LongCount() > 0 || StateData.GetAccountStateTrei().LongCount() == 0) return null;
-                return $"{file} holds balances and there are no blocks they come from. Expected block 0 {Globals.ExpectedGenesisHash}. Start with a new database folder and keep this one: the keys of this wallet are in it.";
+                if (!NoBlocks()) return null;
+                foreach (var (_, db, collection) in StateSnapshotService.CommittedSources)
+                {
+                    file = DbContext.FileNameOf(db()!);
+                    if (!IsEmpty(db()!, collection))
+                        return $"{file} holds the state of a chain ({collection}) and there are no blocks it comes from. Expected block 0 {Globals.ExpectedGenesisHash}. "
+                            + "Start with a new, empty database folder and import the keys of this wallet there. Keep this folder: they are in it.";
+                }
+                return null;
             }
             catch (Exception ex)
             {
@@ -95,7 +108,7 @@ namespace VerifiedXCore.Services
 
         // The config database lies beside the block store and outlives it when only that one is removed. The first start on the
         // selected chain notes the chain in it. One noted for another chain stops the node, and so does one that names none and
-        // holds signatures while no block is stored: nothing says they were made on this chain. The node changes nothing in it then.
+        // holds what keeps the node from signing while no block is stored: nothing says it is of this chain. The node changes nothing in it then.
         // Other rows stop nobody: a wallet signs none, and the committee records follow the chain's (CasterMembershipStore.FollowChain).
         internal static string? ConfigRefusal()
         {
@@ -109,8 +122,8 @@ namespace VerifiedXCore.Services
                 if (rows.FindById(1)?.GenesisHash is { Length: > 0 } noted)
                     return noted == Globals.ExpectedGenesisHash ? null
                         : $"{file} is of the chain with block 0 {noted}. Expected block 0 {Globals.ExpectedGenesisHash}. {move}";
-                if (BlockData.GetBlocks().LongCount() == 0 && SigningRecord.SignedIn(DbContext.DB_Config) is { } signed)
-                    return $"{file} holds what this node signed before ({signed}), and there are no blocks to say on which chain. It could keep the node from signing on the one with block 0 {Globals.ExpectedGenesisHash}. {move}";
+                if (NoBlocks() && SigningRecord.SignedIn(DbContext.DB_Config) is { } signed)
+                    return $"{file} says what this node signed or may not sign ({signed}), and there are no blocks to say on which chain. It could keep the node from signing on the one with block 0 {Globals.ExpectedGenesisHash}. {move}";
             }
             catch (Exception ex)
             {
