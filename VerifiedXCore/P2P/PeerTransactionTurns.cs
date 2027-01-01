@@ -26,7 +26,7 @@ namespace VerifiedXCore.P2P
         /// <summary>A peer's call or push that is being served: who sent it, and when its sender is gone.</summary>
         /// <param name="Pushed">
         /// By a node this one dialled, which hears no answer. Any other is a hub's call, and counts among the running ones of all peers
-        /// (Globals.GlobalConnectionCount) except while it waits here.
+        /// (Globals.GlobalConnectionCount) until it has run, except while it waits here.
         /// </param>
         internal sealed record Call(string Address, CancellationToken Gone, bool Pushed);
 
