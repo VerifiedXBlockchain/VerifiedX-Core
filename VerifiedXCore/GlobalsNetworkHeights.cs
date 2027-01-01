@@ -568,10 +568,9 @@ namespace VerifiedXCore
         public const long CustomTestNetSeatAnchorHeight = 106_536;
         /// <summary>
         /// Marigold's height for bonds funded by its seat anchor counting as aged (Globals.SeatAnchorAgeHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, a seat change point after its first seats, for the same reason. Move it with
-        /// the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, a seat change point after its first seats, for the same reason.
         /// </summary>
-        public const long CustomTestNetSeatAnchorAgeHeight = 259_300;
+        public const long CustomTestNetSeatAnchorAgeHeight = 262_900;
         /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
         /// it). Set to Marigold's trust-model height.
@@ -654,67 +653,69 @@ namespace VerifiedXCore
         public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
         /// <summary>
         /// The first group of rules answering the fourth report of the outside review (Version 4) on Marigold.
-        /// Provisional: set from Marigold's tip on the day the build carrying them rolls out. A seat change point
-        /// (107,500 + 205 x 600).
+        /// Set on 1 January 2027 from Marigold's tip (about 255,400, some 290 blocks an hour), so every node runs the build
+        /// before the block they start at. A seat change point (107,500 + 253 x 600). The four groups after it follow at
+        /// 1,200-block steps (two change points), so a problem at one height is told apart from the next.
         /// </summary>
-        public const long CustomTestNetReportV4RulesHeight = 230_500;
-        /// <summary>Marigold starts the withdrawal matching budget separately, after the first group of rules.</summary>
-        public const long CustomTestNetWithdrawalMatchBudgetHeight = 245_000;
-        /// <summary>Marigold's provisional height for planning sweeps in turn, to be checked before rollout.</summary>
-        public const long CustomTestNetSweepsInTurnHeight = 259_300;
-        /// <summary>Marigold's provisional height for counting exit fees by part and raising them in turns.</summary>
-        public const long CustomTestNetExitFeeWorkHeight = 259_300;
-        public const long CustomTestNetReserveSettlementHeight = 259_300;
+        public const long CustomTestNetReportV4RulesHeight = 259_300;
         /// <summary>
-        /// Marigold's height for the least number of finality votes (Globals.FinalityLeastVotesHeight): about two days (7,200 blocks a
-        /// day) after <see cref="CustomTestNetReportV4RulesHeight"/>, to upgrade every Marigold node first. Move it if the devnet
-        /// is near it before the rollout. A seat change point (107,500 + 229 x 600).
+        /// Marigold starts the withdrawal matching budget separately, after the first group of rules: 1,200 blocks after
+        /// <see cref="CustomTestNetFinalityLeastVotesHeight"/>, a seat change point (107,500 + 257 x 600).
         /// </summary>
-        public const long CustomTestNetFinalityLeastVotesHeight = 244_900;
+        public const long CustomTestNetWithdrawalMatchBudgetHeight = 261_700;
+        /// <summary>Marigold's height for planning sweeps in turn: that of <see cref="CustomTestNetFinalityVotersRenewedHeight"/>.</summary>
+        public const long CustomTestNetSweepsInTurnHeight = 262_900;
+        /// <summary>Marigold's height for counting exit fees by part and raising them in turns: that of <see cref="CustomTestNetFinalityVotersRenewedHeight"/>.</summary>
+        public const long CustomTestNetExitFeeWorkHeight = 262_900;
+        public const long CustomTestNetReserveSettlementHeight = 262_900;
+        /// <summary>
+        /// Marigold's height for the least number of finality votes (Globals.FinalityLeastVotesHeight): 1,200 blocks after
+        /// <see cref="CustomTestNetReportV4RulesHeight"/>. A seat change point (107,500 + 255 x 600).
+        /// </summary>
+        public const long CustomTestNetFinalityLeastVotesHeight = 260_500;
         /// <summary>
         /// Marigold's height for signed payments settling their withdrawals (Globals.SignedPaymentSettlesHeight): that of
-        /// <see cref="CustomTestNetFinalityLeastVotesHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityLeastVotesHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetSignedPaymentSettlesHeight = 244_900;
+        public const long CustomTestNetSignedPaymentSettlesHeight = 260_500;
         /// <summary>
         /// Marigold's height for the seats in force voting after a whole exit time without a final checkpoint
-        /// (Globals.FinalityVotersRenewedHeight): about two days after <see cref="CustomTestNetFinalityLeastVotesHeight"/>, to upgrade every
-        /// Marigold node first. Move it if the devnet is near it before the rollout. A seat change point (107,500 + 253 x 600).
+        /// (Globals.FinalityVotersRenewedHeight): 1,200 blocks after <see cref="CustomTestNetWithdrawalMatchBudgetHeight"/>, so no earlier
+        /// than it. A seat change point (107,500 + 259 x 600).
         /// </summary>
-        public const long CustomTestNetFinalityVotersRenewedHeight = 259_300;
+        public const long CustomTestNetFinalityVotersRenewedHeight = 262_900;
         /// <summary>
         /// Marigold's height for the limit on what a block makes the nodes write (Globals.BlockWriteLimitHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetBlockWriteLimitHeight = 259_300;
+        public const long CustomTestNetBlockWriteLimitHeight = 262_900;
         /// <summary>
         /// Marigold's height for counting what a block reads to tell how long coins wait (Globals.CoinWaitsCountedHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetCoinWaitsCountedHeight = 259_300;
+        public const long CustomTestNetCoinWaitsCountedHeight = 262_900;
         /// <summary>
         /// Marigold's height for blocks that commit to their transactions as they are written (Globals.TransactionsAsWrittenHeight):
-        /// about two days after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, to upgrade every Marigold node first. Move it with
-        /// the tip on the day the build rolls out. A seat change point (107,500 + 277 x 600).
+        /// 1,200 blocks after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>. A seat change point (107,500 + 261 x 600).
         /// </summary>
-        public const long CustomTestNetTransactionsAsWrittenHeight = 273_700;
+        public const long CustomTestNetTransactionsAsWrittenHeight = 264_100;
         /// <summary>
         /// Marigold's height for the form of the records in a membership run (Globals.MembershipRunFormHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetMembershipRunFormHeight = 259_300;
-        /// <summary>Marigold's provisional height for recovery to the same account. Check against the tip before rollout.</summary>
-        public const long CustomTestNetRecoverySameAccountHeight = 259_300;
+        public const long CustomTestNetMembershipRunFormHeight = 262_900;
+        /// <summary>Marigold's height for recovery to the same account: that of <see cref="CustomTestNetFinalityVotersRenewedHeight"/>.</summary>
+        public const long CustomTestNetRecoverySameAccountHeight = 262_900;
         /// <summary>
         /// Marigold's height for vault key rows keeping their vault's class (Globals.KeyClassRecordedHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetKeyClassRecordedHeight = 259_300;
+        public const long CustomTestNetKeyClassRecordedHeight = 262_900;
         /// <summary>
         /// Marigold's height for what a CallBack() costs and leaves (Globals.CallBackCostHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetCallBackCostHeight = 259_300;
+        public const long CustomTestNetCallBackCostHeight = 262_900;
         /// <summary>
         /// Marigold's height for the draw of block makers by their keys (Globals.DrawByKeyHeight): unset. Every caster there needs the build before it, so
         /// it is set, ahead of the tip, on the day the build rolls out.
@@ -722,51 +723,50 @@ namespace VerifiedXCore
         public const long CustomTestNetDrawByKeyHeight = long.MaxValue;
         /// <summary>
         /// Marigold's height for reserve payments that wait between signed checkpoints (Globals.SignedReserveWaitHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetSignedReserveWaitHeight = 259_300;
+        public const long CustomTestNetSignedReserveWaitHeight = 262_900;
         /// <summary>
         /// Marigold's height for a voter's balance being asked for in every block (Globals.VoterBalanceAlwaysHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetVoterBalanceAlwaysHeight = 259_300;
+        public const long CustomTestNetVoterBalanceAlwaysHeight = 262_900;
         /// <summary>
         /// Marigold's height for votes that are a TopicVote() (Globals.VoteIsTopicVoteHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetVoteIsTopicVoteHeight = 259_300;
+        public const long CustomTestNetVoteIsTopicVoteHeight = 262_900;
         /// <summary>
         /// Marigold's height for signed payments settling their bridge exits (Globals.SignedExitPaymentSettlesHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetSignedExitPaymentSettlesHeight = 259_300;
+        public const long CustomTestNetSignedExitPaymentSettlesHeight = 262_900;
         /// <summary>
-        /// Marigold's height for withdrawals whose transactions spend different coins (Globals.PaymentsOnOtherCoinsHeight): about two days
-        /// after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, to upgrade every Marigold node first. Move it with the tip on the
-        /// day the build rolls out. A seat change point (107,500 + 277 x 600).
+        /// Marigold's height for withdrawals whose transactions spend different coins (Globals.PaymentsOnOtherCoinsHeight): that of
+        /// <see cref="CustomTestNetTransactionsAsWrittenHeight"/>, 1,200 blocks after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>.
+        /// A seat change point (107,500 + 261 x 600).
         /// </summary>
-        public const long CustomTestNetPaymentsOnOtherCoinsHeight = 273_700;
+        public const long CustomTestNetPaymentsOnOtherCoinsHeight = 264_100;
         /// <summary>
         /// Marigold's height for payment bookings naming their payment exactly (Globals.PaymentNamedExactlyHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetPaymentNamedExactlyHeight = 259_300;
+        public const long CustomTestNetPaymentNamedExactlyHeight = 262_900;
         /// <summary>
         /// Marigold's height for the payment bookings a block carries (Globals.PaymentBookingsPerBlockHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetPaymentBookingsPerBlockHeight = 259_300;
+        public const long CustomTestNetPaymentBookingsPerBlockHeight = 262_900;
         /// <summary>
         /// Marigold's height for paying shares back and closing withdrawals in turns (Globals.WithdrawalWorkInTurnsHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
         /// </summary>
-        public const long CustomTestNetWithdrawalWorkInTurnsHeight = 259_300;
+        public const long CustomTestNetWithdrawalWorkInTurnsHeight = 262_900;
         /// <summary>
         /// Marigold's height for refunding the open parts of an exit whose burn is consumed instead of failing it
         /// (Globals.ConsumedBurnExitRefundHeight): that of <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason.
-        /// Move it with the tip on the day the build rolls out.
         /// </summary>
-        public const long CustomTestNetConsumedBurnExitRefundHeight = 259_300;
+        public const long CustomTestNetConsumedBurnExitRefundHeight = 262_900;
         /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
