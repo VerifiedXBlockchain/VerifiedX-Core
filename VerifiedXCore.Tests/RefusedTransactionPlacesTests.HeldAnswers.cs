@@ -119,15 +119,22 @@ namespace VerifiedXCore.Tests
             var (most, before) = (Globals.MaxGlobalConnections, Globals.GlobalConnectionCount);
             var running = Enumerable.Range(0, most - before).Select(i =>
                 P2PServer.SignalRQueue(Caller(AddressOf(i / Places)), 1_024, SignalRMessageType.Transaction, () => ends.Task)).ToArray();
-            Assert.Equal(most, Globals.GlobalConnectionCount);
             Task<string> Another(int i) => P2PServer.SignalRQueue(Caller($"172.28.6.{i}"), 1_024, SignalRMessageType.Transaction, () => Task.FromResult("ATMP"));
-            await Assert.ThrowsAsync<HubException>(() => Another(1));
+            try
+            {
+                Assert.Equal(most, Globals.GlobalConnectionCount);
+                await Assert.ThrowsAsync<HubException>(() => Another(1));
 
-            ends.SetResult("TFVP");
-            await Until(() => Globals.GlobalConnectionCount == before, 2);
-            Assert.Contains(running, call => !call.IsCompleted);                                  // their answers are held
-            Assert.Equal("ATMP", await Another(2));
-            await Task.WhenAll(running);
+                ends.SetResult("TFVP");
+                await Until(() => Globals.GlobalConnectionCount == before, 2);
+                Assert.Contains(running, call => !call.IsCompleted);                              // their answers are held
+                Assert.Equal("ATMP", await Another(2));
+            }
+            finally
+            {
+                ends.TrySetResult("TFVP");
+                await Task.WhenAll(running);
+            }
         }
     }
 }
