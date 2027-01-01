@@ -59,11 +59,13 @@ namespace VerifiedXCore.P2P
         private readonly IDuplexPipe? _transport;
         private readonly CountedOutput? _output;
         private readonly int _bufferBytes;
-        private volatile bool _askedToEnd;
+        private readonly OwnLifetime? _lifetime;
 
         private ConnectionEnd(ConnectionContext connection, bool isKnown)
         {
             Connection = _connection = connection;
+            if (connection.Features.Get<IConnectionLifetimeNotificationFeature>() is { } servers)
+                connection.Features.Set<IConnectionLifetimeNotificationFeature>(_lifetime = new OwnLifetime(servers.ConnectionClosedRequested));
             _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
             if (_socket == null) return;
             _bufferBytes = isKnown ? KnownBufferBytes : BufferBytes;
@@ -124,14 +126,13 @@ namespace VerifiedXCore.P2P
         internal async Task FinishAsync(bool waitForCaller = true)
         {
             if (_socket == null || !waitForCaller) return;
-            var stopping = _connection.Features.Get<IConnectionLifetimeNotificationFeature>()?.ConnectionClosedRequested ?? default;
-            bool ServerStops() => stopping.IsCancellationRequested && !_askedToEnd;
+            var stopping = _lifetime?.ServerStops ?? default;
 
             SendWhatWasWritten();
             var began = Environment.TickCount64;
             var lastTaken = began;
             long arrivedBefore = -1, longest = 0;
-            for (var round = 0; !ServerStops(); round++)
+            for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 if (!TryLook(out var open, out var arrived) || !open) break;
                 var left = _output!.Written - arrived;
@@ -144,10 +145,10 @@ namespace VerifiedXCore.P2P
                     CutOff();
                     return;
                 }
-                try { await PauseAsync(round, _askedToEnd ? default : stopping); }
+                try { await PauseAsync(round, stopping); }
                 catch (OperationCanceledException) { }
             }
-            await CloseInOrderAsync(ServerStops() ? StoppingMs : (int)NothingReadFor.TotalMilliseconds);
+            await CloseInOrderAsync(stopping.IsCancellationRequested ? StoppingMs : (int)NothingReadFor.TotalMilliseconds);
         }
 
         /// <summary>
@@ -156,10 +157,8 @@ namespace VerifiedXCore.P2P
         /// </summary>
         internal bool AskToEnd()
         {
-            if (_connection.Features.Get<IConnectionLifetimeNotificationFeature>() is not { } lifetime) return false;
-            _askedToEnd = true;
-            lifetime.RequestClose();
-            return true;
+            _lifetime?.RequestClose();
+            return _lifetime != null;
         }
 
         /// <summary>Whether something that was sent has not arrived yet. False where the system does not say.</summary>
@@ -239,6 +238,25 @@ namespace VerifiedXCore.P2P
             open = info[0] != StateClosed;
             arrived = BitConverter.ToInt64(info[BytesAckedAt..]);
             return true;
+        }
+
+        /// <summary>
+        /// What tells the server to take no more requests of a connection: <see cref="AskToEnd"/>, or that the server stops. The
+        /// connection comes with one signal for both, which could not say afterwards that the server stops as well.
+        /// </summary>
+        private sealed class OwnLifetime : IConnectionLifetimeNotificationFeature
+        {
+            private readonly CancellationTokenSource _ends;
+
+            internal OwnLifetime(CancellationToken serverStops)
+            {
+                ServerStops = serverStops;
+                ConnectionClosedRequested = (_ends = CancellationTokenSource.CreateLinkedTokenSource(serverStops)).Token;
+            }
+
+            internal CancellationToken ServerStops { get; }
+            public CancellationToken ConnectionClosedRequested { get; set; }
+            public void RequestClose() => _ends.Cancel();
         }
 
         /// <summary>

@@ -579,6 +579,30 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, port.Counted());
         }
 
+        /// <summary>Nor for a validator's whose connection was asked to end before, because its room had changed.</summary>
+        [Fact]
+        public async Task A_node_that_stops_does_not_wait_for_validators_whose_room_changed_before()
+        {
+            if (!OperatingSystem.IsLinux()) return; // elsewhere nothing is waited for once the system has the answers
+            foreach (var api in new[] { false, true })
+            {
+                _validators = new[] { ValidatorIp };
+                var limits = api ? ApiLimits() : FrostLimits();
+                var port = api ? await ApiAsync(limits) : await FrostAsync(limits);
+                for (var i = 0; i < 4; i++) await AskAsync(port, 100_000, ValidatorIp, last: false);
+                await EventuallyAsync(() => limits.Counts() == (4, 0), "Their requests are done.");
+                await Task.Delay(200);
+
+                _validators = Array.Empty<string>();
+                limits.ReadValidators();
+                Assert.Equal(4, limits.Counts().Held);
+                var clock = Stopwatch.StartNew();
+                await port.Host.StopAsync(TimeSpan.FromSeconds(20));
+                Assert.InRange(clock.ElapsedMilliseconds, 0, 4000);
+                Assert.Equal((port.Name, 0), (port.Name, port.Counted()));
+            }
+        }
+
         /// <summary>
         /// Where the system does not say what has arrived, a connection still ends in order when it is read, and is cut off
         /// after a few seconds when the server cannot hand its last answers over; both places are given back.
