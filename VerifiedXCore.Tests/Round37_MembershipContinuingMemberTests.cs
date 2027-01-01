@@ -371,6 +371,8 @@ namespace VerifiedXCore.Tests
         {
             var prior = Globals.VreeActivationHeight;
             Globals.VreeActivationHeight = 1;
+            // A chain that is moving: on a stalled one a mark is released for another committee.
+            Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() };
             try
             {
                 Assert.Null(await SignAsIs(Hold(600)));
