@@ -348,11 +348,13 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
+                // It has run: while its answer is only held it counts for its address, not among the running calls of all peers, or
+                // many addresses' held answers would leave the others' calls no room.
+                if (!call.Pushed) Interlocked.Decrement(ref Globals.GlobalConnectionCount);
                 // For a payment already here the pause runs alongside the reply delay. Otherwise a batch
                 // waits for the first replies and then for each pause. Its bytes stay charged until the reply.
                 if (!known) await held;
                 Interlocked.Decrement(ref Lock.ConnectionCount);
-                if (!call.Pushed) Interlocked.Decrement(ref Globals.GlobalConnectionCount);
                 var elapsed = Environment.TickCount64 - begun;
                 if (known)
                 {
