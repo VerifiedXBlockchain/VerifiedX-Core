@@ -742,7 +742,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void WithdrawalMatching_StartsAt245000OnMarigold_AndRemainsUnsetOnBothPublicNetworks()
+        public void WithdrawalMatching_StartsAt261700OnMarigold_AndRemainsUnsetOnBothPublicNetworks()
         {
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
@@ -751,9 +751,9 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true });
             Assert.Equal(long.MaxValue, Globals.WithdrawalMatchBudgetHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
-            Assert.Equal(245_000L, Globals.WithdrawalMatchBudgetHeight);
-            Assert.Equal(230_500L, Globals.CheckpointFoldHeight);
-            Assert.Equal(230_500L, Globals.CoinsInValueOrderHeight);
+            Assert.Equal(261_700L, Globals.WithdrawalMatchBudgetHeight);
+            Assert.Equal(259_300L, Globals.CheckpointFoldHeight);
+            Assert.Equal(259_300L, Globals.CoinsInValueOrderHeight);
         }
 
         /// <summary>What a block reads to tell how long coins wait is counted only where held rows keep their place, from WithdrawalMatchBudgetHeight.</summary>
@@ -797,7 +797,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(long.MaxValue, Globals.SeatAnchorAgeHeight);
             Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
-            Assert.Equal(259_300, Globals.SeatAnchorAgeHeight);
+            Assert.Equal(262_900, Globals.SeatAnchorAgeHeight);
             Assert.True(Globals.SeatAnchorAgeHeight > Globals.SeatPopulationHeight);
             Assert.True(Services.ValidatorSeats.IsChangePoint(Globals.SeatAnchorAgeHeight));
             Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
@@ -1573,7 +1573,7 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.FinalityEnforceHeight < long.MaxValue);
             Assert.Equal(long.MaxValue, Globals.FinalityLeastVotesHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
-            Assert.Equal(244_900, Globals.FinalityLeastVotesHeight);
+            Assert.Equal(260_500, Globals.FinalityLeastVotesHeight);
             Assert.True(VerifiedXCore.Services.ValidatorSeats.IsChangePoint(Globals.FinalityLeastVotesHeight));
             Assert.True(Globals.FinalityLeastVotesHeight > Globals.SeatRollCallHeight);
 
@@ -1605,7 +1605,7 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true });
             Assert.Equal(long.MaxValue, Globals.FinalityVotersRenewedHeight);
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
-            Assert.Equal(259_300, Globals.FinalityVotersRenewedHeight);
+            Assert.Equal(262_900, Globals.FinalityVotersRenewedHeight);
             Assert.True(VerifiedXCore.Services.ValidatorSeats.IsChangePoint(Globals.FinalityVotersRenewedHeight));
             Assert.True(Globals.FinalityVotersRenewedHeight > Math.Max(Globals.FinalityLeastVotesHeight, Globals.SeatRollCallHeight));
 
