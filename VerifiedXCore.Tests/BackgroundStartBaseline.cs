@@ -50,6 +50,7 @@ namespace VerifiedXCore.Tests
             ["Models/SmartContracts/EvolvingFeature.cs"] = 3,
             ["Models/SmartContracts/SmartContractMain.cs"] = 2,
             ["Nodes/BlockcasterNode.cs"] = 5,
+            ["P2P/ConnectionEnd.cs"] = 1, // Sends the end of an answer: the connection's own output, no node store.
             ["P2P/P2PClient.cs"] = 1,
             ["P2P/P2PServer.cs"] = 3, // the third gives back the places kept for a while: no store
             ["P2P/P2PValidatorClient.cs"] = 3,

@@ -638,7 +638,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void Kestrels_own_ceiling_is_above_every_limit()
         {
-            var options = new KestrelServerOptions();
+            var options = new KestrelServerOptions { ApplicationServices = new ServiceCollection().AddOptions().BuildServiceProvider() };
             ValidatorService.CasterApiKestrel(options, 0, ApiLimits());
             Assert.True(options.Limits.MaxConcurrentConnections > Api.CasterTotal + Api.ValidatorTotal + Api.OtherTotal + Api.Loopback);
             Assert.Equal(FrostConnectionLimits.ServerTotal, new FrostConnectionLimits.Room().ServerTotal);

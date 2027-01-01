@@ -100,7 +100,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void The_port_is_held_to_the_limits_before_Kestrel_decides()
         {
-            var options = new KestrelServerOptions();
+            var options = new KestrelServerOptions { ApplicationServices = new ServiceCollection().AddOptions().BuildServiceProvider() };
             P2PConnectionLimits.ConfigureKestrel(options, 0, P2PConnectionLimits.Server);
             Assert.Equal(P2PConnectionLimits.ServerTotal, options.Limits.MaxConcurrentConnections);
             // Hubs that gave their place up and are still closing leave the known validators' places alone.
@@ -653,7 +653,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void The_validator_port_is_held_to_its_limits_before_Kestrel_decides()
         {
-            var options = new KestrelServerOptions();
+            var options = new KestrelServerOptions { ApplicationServices = new ServiceCollection().AddOptions().BuildServiceProvider() };
             ValidatorService.ConfigureValidatorPort(options, 0, P2PConnectionLimits.ValidatorPort);
             Assert.Equal(P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortClosing + P2PConnectionLimits.ValidatorPortKnownTotal,
                 options.Limits.MaxConcurrentUpgradedConnections);
