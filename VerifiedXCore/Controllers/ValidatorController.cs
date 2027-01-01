@@ -670,6 +670,10 @@ namespace VerifiedXCore.Controllers
                 if (!IsCasterParticipantAddress(body.CasterAddress))
                     return Unauthorized();
 
+                // Before its text and its signature are read: the store takes none for a height far ahead.
+                if (ConsensusAttestationStore.TooFarAhead(body.BlockHeight))
+                    return Conflict(ConsensusAttestationStore.HeightTooFarAhead);
+
                 // From the V2 height the body carries the exact text signed. It must name this chain and the block the body
                 // names, and the signature must be over it; it is kept as it came. What only the block tells (its time and
                 // committee) is read by the collector that counts it (ConsensusCertificateVerifier.CountV2).

@@ -29,6 +29,20 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static long RetainHeights => Math.Min(RetainHeightsBehindTip, SlashingEvidence.WindowBlocks);
 
+        /// <summary>
+        /// Heights taken ahead of the tip: as many as are kept behind it. Attestations are sent out while their block is made and
+        /// taken, not later, so a caster up to this many blocks behind keeps what it is sent; one further behind reads the blocks'
+        /// certificates, or asks the casters once it is there. An entry leaves only when the tip has passed its height, so one for
+        /// a height far ahead would stay.
+        /// There is no such limit below the tip: a second text for an old height is still shown to the evidence watcher.
+        /// </summary>
+        private const int TakenHeightsAheadOfTip = RetainHeightsBehindTip;
+
+        public const string HeightTooFarAhead = "Height too far ahead of the tip";
+
+        /// <summary>Whether <paramref name="height"/> is further ahead of the tip than the store takes.</summary>
+        public static bool TooFarAhead(long height) => height > Globals.LastBlock.Height + TakenHeightsAheadOfTip;
+
         private static void PruneUnsafe(long lastCommittedHeight)
         {
             var floor = lastCommittedHeight - RetainHeights;
@@ -55,6 +69,11 @@ namespace VerifiedXCore.Services
             Func<CasterAttestation, bool>? proofCounts = null)
         {
             error = null;
+            if (TooFarAhead(height))
+            {
+                error = HeightTooFarAhead;
+                return false;
+            }
             if (attestation.Signature is { Length: > BlockStaging.MaxAttestationSignatureChars })
             {
                 error = "Signature too long";
