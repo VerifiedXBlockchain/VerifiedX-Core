@@ -88,6 +88,7 @@ namespace VerifiedXCore.Tests
             HeldClaimResolver.Commit = _priorCommit;
             ConsensusCertificateHelper.TakesAtTip = _priorTakes;
             AttestationGuard.ResetForTests();
+            ConsensusAttestationStore.Prune(long.MaxValue);    // the process's own, with room for twelve casters a height: each test has casters of its own
             CasterMembershipStore.InvalidateCache();
             Globals.HttpClientFactory = _priorFactory;
             Globals.IsBlockCaster = _priorIsCaster;
@@ -532,7 +533,8 @@ namespace VerifiedXCore.Tests
             var b = NextBlock(3, 1_000);
             var c = NextBlock(4, 2_000);
             var who = _casters[2];
-            var height = H + 100 + Random.Shared.Next(1_000);                               // the store is the process's own
+            const long height = H;
+            ConsensusAttestationStore.Prune(long.MaxValue);                                 // the store is the process's own
             CasterAttestation Att(Block x) => new() { CasterAddress = who.Address, Signature = SignedBy(2, x) };
             Assert.True(ConsensusAttestationStore.TryAdd(height, who.Address, b.Hash, Att(b), out _));
             Assert.False(ConsensusAttestationStore.TryAdd(height, who.Address, b.Hash, Att(b), out var dup));
