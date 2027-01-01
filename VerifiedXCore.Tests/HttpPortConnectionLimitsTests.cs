@@ -220,7 +220,9 @@ namespace VerifiedXCore.Tests
             const int each = 4;
             var callers = ips.SelectMany(ip => Enumerable.Repeat(ip, each)).Concat(casters.SelectMany(ip => Enumerable.Repeat(ip, Api.PerCaster))).ToList();
             var answers = new ConcurrentBag<string>();
-            await Parallel.ForEachAsync(callers, new ParallelOptions { MaxDegreeOfParallelism = 256 }, async (from, _) => answers.Add(await AskAsync(port, from)));
+            // macOS lets about 128 connections wait to be accepted and resets the rest: fewer at once there, the same callers in all.
+            var atOnce = OperatingSystem.IsMacOS() ? 100 : 256;
+            await Parallel.ForEachAsync(callers, new ParallelOptions { MaxDegreeOfParallelism = atOnce }, async (from, _) => answers.Add(await AskAsync(port, from)));
 
             Assert.Equal(callers.Count, answers.Count(a => a.StartsWith("HTTP/1.1 200", StringComparison.Ordinal)));
             Assert.Equal(Api.OtherTotal + callers.Count, limits.Counts().Held); // each still open, none closed for another

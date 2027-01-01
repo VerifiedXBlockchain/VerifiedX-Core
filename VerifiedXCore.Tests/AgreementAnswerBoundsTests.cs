@@ -19,15 +19,21 @@ namespace VerifiedXCore.Tests
     public class AgreementAnswerBoundsTests : IDisposable
     {
         private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, string>> _priorVotes = Globals.CasterWinnerVoteDict;
+        private readonly Block _priorTip = Globals.LastBlock;
         private readonly (PrivateKey Key, string Pub, string Address) _caster = NewKey();
         private const long Height = 41;
 
-        public AgreementAnswerBoundsTests() => Globals.CasterWinnerVoteDict = new ConcurrentDictionary<long, ConcurrentDictionary<string, string>>();
+        public AgreementAnswerBoundsTests()
+        {
+            Globals.CasterWinnerVoteDict = new ConcurrentDictionary<long, ConcurrentDictionary<string, string>>();
+            Globals.LastBlock = new Block { Height = Height - 1 }; // a vote far below the tip is not kept
+        }
 
         public void Dispose()
         {
             WinnerVoteStore.PruneBelow(long.MaxValue);
             Globals.CasterWinnerVoteDict = _priorVotes;
+            Globals.LastBlock = _priorTip;
         }
 
         private static (PrivateKey, string, string) NewKey()

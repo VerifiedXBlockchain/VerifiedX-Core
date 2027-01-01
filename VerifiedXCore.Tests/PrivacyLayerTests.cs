@@ -14,9 +14,11 @@ namespace VerifiedXCore.Tests
     {
         private readonly string _dbPath;
         private readonly LiteDatabase _db;
+        private readonly Block _priorTip = Globals.LastBlock;
 
         public PrivacyLayerTests()
         {
+            Globals.LastBlock = new Block { Height = -1 }; // the pools' trees take their shape from the tip
             _dbPath = Path.Combine(Path.GetTempPath(), "vfx_privacy_ut_" + Guid.NewGuid() + ".db");
             _db = new LiteDatabase(new ConnectionString { Filename = _dbPath, Connection = ConnectionType.Direct });
             PrivacyDbContext.EnsurePrivacyIndexes(_db);
@@ -25,6 +27,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             _db.Dispose();
+            Globals.LastBlock = _priorTip;
             try { File.Delete(_dbPath); } catch { /* ignore */ }
         }
 
