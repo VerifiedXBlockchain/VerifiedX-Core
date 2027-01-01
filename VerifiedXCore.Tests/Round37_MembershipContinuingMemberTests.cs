@@ -349,6 +349,153 @@ namespace VerifiedXCore.Tests
             finally { Globals.VreeActivationHeight = prior; }
         }
 
+        /// <summary>The maintenance hold that follows the head, as a proposer builds it, without a signature.</summary>
+        private CasterMembershipRecord Hold(long seconds)
+        {
+            var hold = Record(_head.RecordSeq + 1, _head.EffectiveFromHeight + 100, _head.RecordHash, VreeElection.MaintenanceHoldChangeType, "",
+                Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            (hold.HoldSeconds, hold.SchemeVersion) = (seconds, VreeElection.SchemeVersionV1);
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            return hold;
+        }
+
+        private static CasterMembershipStore.SignedSeqMarker? MarkAt(long seq) =>
+            DbContext.DB_Config.GetCollection<CasterMembershipStore.SignedSeqMarker>("rsrv_membership_signed").FindById(seq);
+
+        /// <summary>
+        /// A hold is signed only when a member of the committee proposed it, as a promotion is: the record already carries
+        /// that member's signature over this record. One that is refused leaves the sequence free for a member's own proposal.
+        /// </summary>
+        [Fact]
+        public async Task AHoldNoMemberProposed_IsNotSigned_AndLeavesTheSequenceFree()
+        {
+            var prior = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                Assert.Null(await SignAsIs(Hold(600)));
+                Assert.Null(MarkAt(_head.RecordSeq + 1));
+
+                SeeD("10.0.0.4");
+                Assert.NotNull(await Sign(PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"))));
+            }
+            finally { Globals.VreeActivationHeight = prior; }
+        }
+
+        [Theory]
+        [InlineData("a validator outside the committee")]
+        [InlineData("a member, under the name of another")]
+        [InlineData("a member, broken")]
+        [InlineData("a member, over a hold of another length")]
+        [InlineData("a member, listed more often than a record may list a signer")]
+        public async Task AHoldWithoutAMembersValidSignatureOverIt_IsNotSigned(string signedBy)
+        {
+            var hold = Hold(600);
+            var byB = SignatureOf(_b, hold);
+            hold.Signatures.AddRange(signedBy switch
+            {
+                "a validator outside the committee" => new[] { SignatureOf(_d, hold) },
+                "a member, under the name of another" => new[] { new RecordSignature { SignerAddress = _c.Address, Signature = byB.Signature } },
+                "a member, broken" => new[] { new RecordSignature { SignerAddress = _b.Address, Signature = "broken" }, null! },
+                "a member, over a hold of another length" => new[] { SignatureOf(_b, Hold(3_600)) },
+                _ => Enumerable.Repeat(byB, CasterMembershipStore.MaxEntriesPerSigner + 1),
+            });
+            var prior = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                Assert.Null(await SignAsIs(hold));
+                Assert.Null(MarkAt(hold.RecordSeq));
+
+                // The same hold with the member's signature over it, once: signed.
+                hold.Signatures = new List<RecordSignature> { byB };
+                Assert.NotNull(await SignAsIs(hold));
+            }
+            finally { Globals.VreeActivationHeight = prior; }
+        }
+
+        /// <summary>
+        /// The operator's route, from the request to the stored record. On a member (A) the record goes out with A's own
+        /// signature, another member signs it, and it is appended. On a validator outside the committee (D) it goes out with none, and
+        /// no member signs it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheOperatorsHold_IsSignedAndAppended_WhenAMemberIssuesIt(bool member)
+        {
+            var (priorActivation, priorFactory, priorCasters, priorIsCaster) =
+                (Globals.VreeActivationHeight, Globals.HttpClientFactory, Globals.BlockCasters, Globals.IsBlockCaster);
+            var committee = new CommitteeNodes(new Dictionary<string, Account> { ["10.0.0.1"] = _a, ["10.0.0.2"] = _b, ["10.0.0.3"] = _c });
+            try
+            {
+                Globals.VreeActivationHeight = 1;
+                Globals.HttpClientFactory = committee;
+                if (!member) ActAs(_d);
+
+                var answer = (Microsoft.AspNetCore.Mvc.OkObjectResult)(await new VerifiedXCore.Controllers.ValidatorController().VreeMaintenanceHold(600)).Result!;
+
+                Assert.Equal(member, Newtonsoft.Json.Linq.JObject.Parse((string)answer.Value!).Value<bool>("Success"));
+                Assert.NotEmpty(committee.Asked);
+                Assert.All(committee.Asked, asked => Assert.Equal(member ? new[] { _a.Address } : Array.Empty<string>(), asked.Signatures.Select(s => s.SignerAddress)));
+                CasterMembershipStore.InvalidateCache();
+                var stored = CasterMembershipStore.GetCurrent()!;
+                if (!member)
+                {
+                    Assert.Equal(_head.RecordHash, stored.RecordHash);
+                    Assert.Null(MarkAt(_head.RecordSeq + 1));
+                    return;
+                }
+                Assert.Equal((_head.RecordSeq + 1, VreeElection.MaintenanceHoldChangeType, 600L), (stored.RecordSeq, stored.ChangeType, stored.HoldSeconds));
+                // A's own first, then that of the first other member asked, in the order of their addresses.
+                Assert.Equal(new[] { _a.Address, new[] { _b.Address, _c.Address }.Min(StringComparer.Ordinal)! }, stored.Signatures.Select(s => s.SignerAddress));
+                Assert.True(CasterMembershipStore.ValidateSuccessor(_head, stored, out var why), why);
+            }
+            finally
+            {
+                (Globals.VreeActivationHeight, Globals.HttpClientFactory, Globals.BlockCasters, Globals.IsBlockCaster) =
+                    (priorActivation, priorFactory, priorCasters, priorIsCaster);
+                Globals.SyncKnownCastersFromBlockCasters();
+            }
+        }
+
+        /// <summary>Makes <paramref name="account"/> this node's validator.</summary>
+        private static void ActAs(Account account)
+        {
+            foreach (var held in AccountData.GetAccounts().FindAll().ToList())
+            {
+                held.IsValidating = held.Address == account.Address;
+                AccountData.GetAccounts().Update(held);
+            }
+            Globals.ValidatorAddress = account.Address;
+        }
+
+        /// <summary>The committee's nodes: each answers a sign request at its address as that member, through the production handler.</summary>
+        private sealed class CommitteeNodes : System.Net.Http.HttpMessageHandler, System.Net.Http.IHttpClientFactory
+        {
+            private readonly Dictionary<string, Account> _byIp;
+            public readonly List<CasterMembershipRecord> Asked = new();
+            public CommitteeNodes(Dictionary<string, Account> byIp) => _byIp = byIp;
+            public System.Net.Http.HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+
+            protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken token)
+            {
+                if (!request.RequestUri!.AbsolutePath.EndsWith("/SignMembershipRecord") || !_byIp.TryGetValue(request.RequestUri.Host, out var member))
+                    return new(System.Net.HttpStatusCode.OK);
+                var asked = Newtonsoft.Json.JsonConvert.DeserializeObject<MembershipSignRequest>(await request.Content!.ReadAsStringAsync(token))!;
+                Asked.Add(asked.Candidate!);
+                var proposer = AccountData.GetLocalValidator();
+                ActAs(member);
+                try
+                {
+                    var signature = await CasterMembershipService.HandleSignRequestAsync(asked);
+                    return signature == null ? new(System.Net.HttpStatusCode.Conflict)
+                        : new(System.Net.HttpStatusCode.OK) { Content = new System.Net.Http.StringContent(Newtonsoft.Json.JsonConvert.SerializeObject(signature)) };
+                }
+                finally { ActAs(proposer); }
+            }
+        }
+
         [Fact]
         public void AnHonestDemotion_PassesTheSignersRecordChecks()
         {

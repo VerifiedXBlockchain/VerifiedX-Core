@@ -477,14 +477,17 @@ namespace VerifiedXCore.Services
                     CasterLogUtility.Log($"MEMBERSHIP: REFUSED to sign Promotion of {candidate.ChangedAddress} at seq {candidate.RecordSeq} — {refusal}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                     return null;
                 }
-                // ... and only one a member proposed: every proposer signs its record before asking the others
-                // (ProposeRotationAsync), so an honest request carries a member's signature over this record. Without one,
-                // any eligible validator could ask for its own promotion and take the seat ahead of the seat proposer's.
+            }
+            // A promotion or a hold is signed only when a member proposed it: every proposer signs its record before asking
+            // the others (ProposeRotationAsync), so an honest request carries a member's signature over this record, once.
+            if (candidate.ChangeType is "Promotion" or VreeElection.MaintenanceHoldChangeType)
+            {
                 var proposedPayload = CasterMembershipStore.CanonicalPayload(candidate);
-                if (candidate.Signatures?.Any(s => s != null && headSet.Contains(s.SignerAddress ?? "")
+                if (CasterMembershipStore.RepeatedSignerRefusal(candidate) != null
+                    || candidate.Signatures?.Any(s => s != null && headSet.Contains(s.SignerAddress ?? "")
                         && SignatureService.VerifySignature(s.SignerAddress, proposedPayload, s.Signature)) != true)
                 {
-                    CasterLogUtility.Log($"MEMBERSHIP: REFUSED to sign Promotion of {candidate.ChangedAddress} at seq {candidate.RecordSeq} — no member of the committee proposed it. Proposer={request.ProposerAddress}", "MEMBERSHIP");
+                    CasterLogUtility.Log($"MEMBERSHIP: REFUSED to sign {candidate.ChangeType} {candidate.ChangedAddress} at seq {candidate.RecordSeq} — no member of the committee proposed it. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                     return null;
                 }
             }
