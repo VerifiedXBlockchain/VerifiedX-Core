@@ -132,7 +132,7 @@ namespace VerifiedXCore.Tests
 
         private static Seat NewSeat()
         {
-            var key = new PrivateKey("secp256k1");
+            var key = TestKeys.New();
             var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
             return new Seat(key, pub, AccountData.GetHumanAddress(pub));
         }
