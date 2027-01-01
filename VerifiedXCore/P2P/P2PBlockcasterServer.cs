@@ -87,6 +87,16 @@ namespace VerifiedXCore.P2P
                     return;
                 }
 
+                // No longer than a node's own, as on the validators' hub, before anything of them is kept. Not the name: a
+                // validator may start with one of any length, and nothing is kept of it before the signature is checked.
+                var handshake = InputValidationHelper.ValidateHandshakeHeaders(address, time, "", publicKey, signature, walletVersion, nonce);
+                if (!handshake.IsValid)
+                {
+                    _ = EndOnConnect(peerIP, "Connection rejected due to invalid handshake data format.",
+                        $"Invalid handshake data: {string.Join(", ", handshake.Errors)}");
+                    return;
+                }
+
                 // Validate required fields
                 if (string.IsNullOrWhiteSpace(address) ||
                     string.IsNullOrWhiteSpace(time) ||
@@ -120,17 +130,6 @@ namespace VerifiedXCore.P2P
                 if (timeValue > now + 5)
                 {
                     _ = EndOnConnect(peerIP, "Timestamp from future.", "Future timestamp from: " + peerIP);
-                    return;
-                }
-
-                // Clean up expired nonces periodically
-                CleanupExpiredNonces(now);
-
-                // Check for nonce reuse (replay attack prevention)
-                var nonceKey = $"{address}:{nonce}";
-                if (!_usedNonces.TryAdd(nonceKey, now))
-                {
-                    _ = EndOnConnect(peerIP, "Nonce already used.", "Replay attack detected from: " + peerIP);
                     return;
                 }
 
@@ -174,6 +173,18 @@ namespace VerifiedXCore.P2P
                     _ = EndOnConnect(peerIP,
                         "Authentication failed. You are being disconnected.",
                         "Signature verification failed from: " + peerIP);
+                    return;
+                }
+
+                // Clean up expired nonces periodically
+                CleanupExpiredNonces(now);
+
+                // Check for nonce reuse (replay attack prevention). Only the signer's own nonce is kept, and it is looked up and
+                // kept in one step: of several connections with the same signed headers one is let in.
+                var nonceKey = $"{address}:{nonce}";
+                if (!_usedNonces.TryAdd(nonceKey, now))
+                {
+                    _ = EndOnConnect(peerIP, "Nonce already used.", "Replay attack detected from: " + peerIP);
                     return;
                 }
 
