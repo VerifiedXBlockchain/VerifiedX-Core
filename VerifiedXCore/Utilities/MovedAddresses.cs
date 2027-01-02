@@ -11,7 +11,7 @@ namespace VerifiedXCore.Utilities
     /// </summary>
     public static class MovedAddresses
     {
-        /// <summary>A route's address, and the body it takes now.</summary>
+        /// <summary>A route's address, and every field of the body it takes now.</summary>
         internal static readonly IReadOnlyDictionary<string, string> Bodies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["api/V1/UnlockWallet"] = "Password",
@@ -19,17 +19,17 @@ namespace VerifiedXCore.Utilities
             ["api/V1/GetEncryptedPassword"] = "Password",
             ["api/V1/GetEncryptWallet"] = "Password",
             ["api/V1/GetDecryptWallet"] = "Password",
-            ["api/V1/GetRestoreHDWallet"] = "Mnemonic",
-            ["api/V1/ImportPrivateKey"] = "PrivateKey, Scan",
-            ["api/V1/CreateSignatureFromPrivateKey"] = "PrivateKey, Message",
-            ["btcapi/BTCV2/ImportPrivateKey"] = "PrivateKey, AddressFormat",
+            ["api/V1/GetRestoreHDWallet"] = "Mnemonic. Optional: ExactSpacing",
+            ["api/V1/ImportPrivateKey"] = "PrivateKey. Optional: Scan, Legacy",
+            ["api/V1/CreateSignatureFromPrivateKey"] = "PrivateKey, Message. Optional: Legacy",
+            ["btcapi/BTCV2/ImportPrivateKey"] = "PrivateKey. Optional: AddressFormat",
             ["rsapi/RSV1/GetReserveAccountNFTAssets"] = "SmartContractUID, Address, Password",
             ["rsapi/RSV1/DecodeRestoreCode"] = "RestoreCode",
             ["rsapi/RSV1/PublishReserveAccount"] = "Address, Password",
             ["rsapi/RSV1/CallBackReserveAccountTx"] = "Hash, Password",
-            ["rsapi/RSV1/RecoverReserveAccountTx"] = "RestoreCode, Address, Password",
-            ["rsapi/RSV1/UnlockReserveAccount"] = "Address, UnlockTime, Password",
-            ["scapi/SCV1/ProveOwnership"] = "SmartContractUID, Password",
+            ["rsapi/RSV1/RecoverReserveAccountTx"] = "RestoreCode, Address, Password. Optional: Take, Leave",
+            ["rsapi/RSV1/UnlockReserveAccount"] = "Address, Password. Optional: UnlockTime",
+            ["scapi/SCV1/ProveOwnership"] = "SmartContractUID. Optional: Password (when a reserve account owns the contract)",
         };
 
         /// <summary>The one route above that still answers a GET: for a contract that no reserve account owns, whose id alone is in the address.</summary>

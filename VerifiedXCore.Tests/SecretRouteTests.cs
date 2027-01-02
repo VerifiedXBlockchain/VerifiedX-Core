@@ -161,18 +161,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(9, marked.Count);
         }
 
-        /// <summary>What an old address answers names a route that is there, and what its body holds.</summary>
+        /// <summary>What an old address answers names a route that is there, and every field of its body: those it can't do without first.</summary>
         [Fact]
         [Trait("Category", "CodeRules")]
         public void WhatAnOldAddressIsTold_IsTrue()
         {
             using var server = Host<Startup>();
+            var models = server.Services.GetRequiredService<IModelMetadataProvider>();
+            static string Names(IEnumerable<string> names) => string.Join(", ", names.OrderBy(n => n, StringComparer.Ordinal));
             foreach (var (address, body) in MovedAddresses.Bodies)
             {
                 var route = Assert.Single(RoutesOf(server), r => r.RoutePattern.RawText == address);
                 Assert.Equal(new[] { "POST" }, route.Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods);
                 var type = Assert.Single(route.Metadata.GetMetadata<ControllerActionDescriptor>()!.Parameters).ParameterType;
-                foreach (var field in body.Split(", ")) Assert.NotNull(type.GetProperty(field));
+                var told = Regex.Replace(body, @" \(.*?\)", "").Split(". Optional: ");
+                var needed = models.GetMetadataForType(type).Properties.Where(p => !p.ModelType.IsValueType && p.IsRequired).Select(p => p.PropertyName!).ToList(); // (a number or a yes/no has a value when it is left out)
+                Assert.Equal((address, Names(needed)), (address, Names(told[0].Split(", "))));
+                Assert.Equal((address, Names(type.GetProperties().Select(p => p.Name).Except(needed))), (address, Names(told.Skip(1).SelectMany(t => t.Split(", ")))));
             }
         }
 
