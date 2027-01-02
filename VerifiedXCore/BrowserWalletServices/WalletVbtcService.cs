@@ -31,6 +31,7 @@ namespace VerifiedXCore.BrowserWalletServices
             var share = Bitcoin.Services.VBTCChainView.PassShare.OfItsVaults(inParts: true);
             var (resultList, held) = (new List<object>(), new List<object>());
             var seen = new HashSet<string>();
+            var reporting = Bitcoin.Attestation.BtcReportDelay.VaultsByOneLook();
             next = null;
 
             foreach (var (id, scState) in SmartContractStateTrei.GetvBTCSmartContracts(address, after))
@@ -118,6 +119,8 @@ namespace VerifiedXCore.BrowserWalletServices
                         freezeHeight = kind.FreezeHeight,
                         frozen = kind.Frozen,
                         vaultNote = kind.Note,
+                        // Whether Bitcoin's reports are late, by what this node last heard of Bitcoin (null for a legacy vault).
+                        bitcoinReporting = reporting(scState.SmartContractUID),
                         openWithdrawals = OpenWithdrawalsOf(scState.SmartContractUID, address),
                         proofBlockHeight = contract?.ProofBlockHeight ?? 0,
                         totalValidators = contract?.TotalRegisteredValidators ?? 0,
@@ -234,7 +237,8 @@ namespace VerifiedXCore.BrowserWalletServices
                 destination = active?.BTCDestination ?? "",
                 requestHash = active?.TransactionHash ?? "",
                 attested = Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID),
-                withdrawal = active == null ? null : Bitcoin.Attestation.BtcVaultView.Withdrawal(scUID, active.TransactionHash)
+                withdrawal = active == null ? null : Bitcoin.Attestation.BtcVaultView.Withdrawal(scUID, active.TransactionHash),
+                bitcoinReporting = Bitcoin.Attestation.BtcReportDelay.Vault(scUID)
             };
         }
 

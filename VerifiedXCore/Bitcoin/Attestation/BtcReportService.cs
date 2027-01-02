@@ -518,6 +518,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static TimeSpan StalledAfter = TimeSpan.FromMinutes(10);
 
         public static BtcReportStatus Status { get; private set; } = new();
+
+        /// <summary>
+        /// What a round of report work found Bitcoin to hold for the chain: how far this validator's own view of it reaches, the time of its last block,
+        /// the first block with a vault event not reported yet, and whether every block buried by then had been looked through (<see cref="BtcReportDelay"/>).
+        /// </summary>
+        internal sealed record OwnLook(DateTime AtUtc, long BitcoinHeight, long? LastBlockTime, long? EventBlock, bool Complete);
+        /// <summary>The last round's; null before the first.</summary>
+        internal static OwnLook? LastLook;
         private static DateTime _signerWarningLogged = DateTime.MinValue;
         private static DateTime _ownNodeWarningLogged = DateTime.MinValue;
 
@@ -679,6 +687,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return;
             }
             status.Waiting = plan.Waiting;
+            LastLook = new OwnLook(RunningTime.UtcNow, status.BitcoinTipHeight, view.HeaderAt(status.BitcoinTipHeight)?.Time,
+                plan.Reports.FirstOrDefault(p => p.Kind is BtcPlannedReport.Forward or BtcPlannedReport.Part)?.Report.BlockHeight,
+                plan.Waiting == null && !plan.Reports.Any(p => p.Kind is BtcPlannedReport.Replacement or BtcPlannedReport.Rewind));
             status.SweepPositionProblem = Planner.PositionProblem;
 
             // From BtcReportOutage's height: a recorded stalled report this node's own view confirms in full is signed too, as
