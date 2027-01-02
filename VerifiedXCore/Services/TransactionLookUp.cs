@@ -81,8 +81,10 @@ namespace VerifiedXCore.Services
             {
                 var search = await Locate(hash, fromBlock);
                 // A block found before the rollback of it is no block of this chain: looked for again.
-                var moved = new Answer();
-                var answer = await RecoveryReceipts.Steady(() => Describe(hash, search) ?? moved);
+                var (moved, read) = (new Answer(), new Answer());
+                // A block is listed a moment before its apply begins: until then the state does not have what became of it. Not waited for where the apply failed.
+                var answer = await RecoveryReceipts.Steady(() => read = Describe(hash, search) ?? moved, tooSoon: () => read.Outcome != null
+                    && read.Height > StateData.StateAppliedThrough && !StateTreiStatusService.HoldsStateAppliedThroughDown());
                 if (!ReferenceEquals(answer, moved)) return answer;
             }
             return null;

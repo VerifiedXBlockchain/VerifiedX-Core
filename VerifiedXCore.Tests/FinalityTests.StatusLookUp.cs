@@ -260,5 +260,35 @@ namespace VerifiedXCore.Tests
             // A Recover() names its receipt; this one was neither sent from here nor of a reserve of this wallet.
             Assert.Equal(("InBlock", "Recovery", "Unknown"), await Now(new Transaction { Hash = Hex(9001) }));
         }));
+
+        /// <summary>
+        /// A block is stored and its transactions are known as mined a moment before it is applied. What became of one is not said in between: its
+        /// answer waits for the apply. One with nothing to follow is answered at once. Where the apply failed the answer says that there is no record.
+        /// </summary>
+        [Fact]
+        public async Task BetweenABlockAndItsApply_TheOutcomeWaits() => await WithTheLookUp(600, async () => await AsAValidator(false, async () =>
+        {
+            while (Globals.LastBlock.Height < 640) await Next(_clock += Block10Minutes);
+            Transaction payment = SentIn(_clock), plain = Payment(_clock);
+            var block = new Block { Height = 641, Hash = Hex(641), PrevHash = Hex(640), StateRoot = "root641", Timestamp = _clock, Transactions = new List<Transaction> { payment, plain } };
+            foreach (var tx in block.Transactions) tx.Height = block.Height;
+            BlockchainData.GetBlocks().InsertSafe(block);
+            Globals.LastBlock = block;
+            BlockValidatorService.UpdateMemBlocks(block);
+
+            var asked = Task.Run(() => StatusOf(payment.Hash));
+            Is(await StatusOf(plain.Hash), "InBlock", 641, 0, 610);
+            await Task.Delay(300);
+            Assert.False(asked.IsCompleted);
+            StateTreiStatusService.SetIncompleteApply("a write of that block failed");
+            try { Assert.Equal(("InBlock", "Unknown"), ((string?)(await asked)["Status"], (string?)(await asked)["Outcome"]!["Status"])); }
+            finally { StateTreiStatusService.SetSynced(640); }
+
+            asked = Task.Run(() => StatusOf(payment.Hash));
+            await Task.Delay(300);
+            Assert.False(asked.IsCompleted);
+            Assert.True(await BlockValidatorService.ApplyAndSettleAsync(block));
+            Assert.Equal(("InBlock", "Pending"), ((string?)(await asked)["Status"], (string?)(await asked)["Outcome"]!["Status"]));
+        }));
     }
 }
