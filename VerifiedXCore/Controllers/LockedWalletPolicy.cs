@@ -74,7 +74,7 @@ namespace VerifiedXCore.Controllers
             "IntegrationsV1.Network", "IntegrationsV1.Height", "IntegrationsV1.LastBlock",
 
             // ── Reserve (reads only; unlock/restore/sign stay locked) ───────────────────────
-            "RSV1.GetAllReserveAccounts", "RSV1.GetReserveAccountInfo", "RSV1.GetReserveTransactions",
+            "RSV1.GetAllReserveAccounts", "RSV1.GetReserveAccountInfo", "RSV1.GetReserveTransactions", "RSV1.GetRecoveryPreview", "RSV1.GetRecoveryReceipt",
 
             // ── Decentralized shop browsing (reads + connect; no bids, saves, publishes) ────
             "DSTV1.Get", "DSTV1.GetCollection", "DSTV1.GetAllCollections", "DSTV1.GetDefaultCollection",

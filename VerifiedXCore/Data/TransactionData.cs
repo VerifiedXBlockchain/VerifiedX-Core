@@ -454,6 +454,7 @@ namespace VerifiedXCore.Data
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
             using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
+            var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(transaction);
             var taken = await OwnReserveSend(transaction.FromAddress, async () =>
             {
                 if (!await AddToPool(transaction)) return false;
@@ -464,6 +465,7 @@ namespace VerifiedXCore.Data
             });
             if (!taken)
                 return "this node's mempool did not take it";
+            VerifiedXCore.Services.RecoveryReceipts.Sent(transaction, nonceBefore);
             return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
                 ? $"{noneTook}. It waits in this node's mempool only"
                 : null;
@@ -2799,8 +2801,14 @@ namespace VerifiedXCore.Data
                 // Submitted again while it waits or once it is mined, perhaps signed anew, it is sent already, and answered so
                 // whatever the rules would say of it now: its own payment may have left its sender less than it takes. Asked again
                 // when it is refused: it may have come in, or been mined, while it was judged.
-                if (WasSubmitted(tx)) return (null, false);
+                var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(tx);
+                if (WasSubmitted(tx))
+                {
+                    if (!Globals.MemBlocks.ContainsKey(tx.Hash)) VerifiedXCore.Services.RecoveryReceipts.Sent(tx, nonceBefore); // it came from a peer before: followed from here on all the same
+                    return (null, false);
+                }
                 var answer = await JudgeAndAdmit(tx, verified);
+                if (answer.Added) VerifiedXCore.Services.RecoveryReceipts.Sent(tx, nonceBefore);
                 return answer.Refused != null && WasSubmitted(tx) ? (null, false) : answer;
             }
             catch (Exception) when (WasSubmitted(tx)) { return (null, false); } // nor does a fault on the way make it unsent

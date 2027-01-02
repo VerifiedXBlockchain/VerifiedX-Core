@@ -55,14 +55,15 @@ namespace VerifiedXCore.Data
         private static string WaitingPlace(string reserve, long due, string hash) => $"{reserve}|{ChangeOrder.Number(due)}|{hash}";
         private static string UidPlace(string? uid) => uid != null && Regex.IsMatch(uid, "^[0-9a-f]{1,64}:[0-9]{1,20}$") ? uid.Replace(':', 'g') : "";
 
-        /// <summary>One thing a recovery moves: its place in the order, what moving it counts for, and the move.</summary>
-        private sealed record RecoveryPart(string Place, long Units, Func<Task> Move);
+        /// <summary>One thing a recovery moves: its place in the order, what moving it counts for, the move, and its row (null: another address's).</summary>
+        private sealed record RecoveryPart(string Place, long Units, Func<Task> Move, object? Row);
 
         /// <summary>
         /// What comes after the place the recovery has come to, up to <paramref name="units"/> (one at least), and whether that is all of the
         /// part. Read as far as it is taken, whatever the reserve holds. Rows the store takes for equal by their key are never parted.
         /// </summary>
-        private static (List<RecoveryPart> Found, bool All) Next(ReserveRecovery r, long units, Block block)
+        /// <param name="preview">Only looked at (<see cref="PreviewRecovery"/>): goes on past what the recovery waits for.</param>
+        private static (List<RecoveryPart> Found, bool All) Next(ReserveRecovery r, long units, Block block, bool preview = false)
         {
             var sizes = new BlockWriteLimit.RowSizes(block.Height);
             string from = r.Reserve, to = r.Recovery;
@@ -79,10 +80,10 @@ namespace VerifiedXCore.Data
                         // The store compares without regard to letter case: another address's row among them is passed over, and counts for its reading.
                         // The ledger balance and the contract itself must stay until the due send has had its
                         // turn. Wait here, before a later send or the sweep of all positions can take either.
-                        if (row is ReserveTransactions send && send.FromAddress == from && send.TransactionType != TransactionType.TX
+                        if (!preview && row is ReserveTransactions send && send.FromAddress == from && send.TransactionType != TransactionType.TX
                             && PayeeComesFirst(r, send)) return (found, false);
                         var its = isIts(row);
-                        var part = new RecoveryPart(place, its ? unitsOf(row) : 1, its ? () => move(row) : () => Task.CompletedTask);
+                        var part = new RecoveryPart(place, its ? unitsOf(row) : 1, its ? () => move(row) : () => PassedOver(from, row), its || row is ReserveTransactions { FromAddress: var sender } && sender == from ? row : null);
                         found.Add(part);
                         sum += part.Units;
                     }
@@ -104,6 +105,7 @@ namespace VerifiedXCore.Data
                         (sc.OwnerAddress, sc.NextOwner, sc.IsLocked) = (to, null, false);
                         await WriteContractStateAsync(contracts, sc);
                         RecordFollowsOwner(sc.SmartContractUID, to, block.Height);
+                        RecoveryReceipts.Note(ContractItem(sc));
                     });
                 case ReserveRecovery.Parts.Tokens:
                     // A reserve cannot pause, mint or hand a token contract on: without this its owner's powers were stuck for good (round 28).
@@ -111,15 +113,32 @@ namespace VerifiedXCore.Data
                     {
                         sc.TokenDetails!.ContractOwner = to;
                         await WriteContractStateAsync(contracts, sc);
+                        RecoveryReceipts.Note(ContractItem(sc, ownership: true));
                     });
                 default:
                     return Read(VaultLedgerStore.Entries(), PositionsIndex, from, entry => entry.Address + "|" + entry.Id, entry => entry.Address == from, _ => BlockWriteLimit.VaultInTransfer, entry =>
                     {
-                        ApplyVBTCV2LedgerPair(entry.ContractUid, from, to, entry.Balance, $"RECOVERY:{from}"); // (the index holds none of zero)
+                        RecoveryReceipts.Note(PositionItem(entry.ContractUid, entry.Balance, ApplyVBTCV2LedgerPair(entry.ContractUid, from, to, entry.Balance, $"RECOVERY:{from}"))); // (the index holds none of zero)
                         return Task.CompletedTask;
                     });
             }
         }
+
+        /// <summary>A payment the recovery does not take back goes to whom it was sent: its owner is told.</summary>
+        private static Task PassedOver(string reserve, object? row)
+        {
+            if (row is ReserveTransactions send && send.FromAddress == reserve) RecoveryReceipts.Note(RecoveryItem.Of(send).As(RecoveryItem.Outcomes.ToPayee));
+            return Task.CompletedTask;
+        }
+
+        /// <summary>What a row of a recovery's <paramref name="part"/> is, for its owner.</summary>
+        private static RecoveryItem? ItemOf(ReserveRecovery.Parts part, object? row) => row switch
+        {
+            ReserveTransactions send => RecoveryItem.Of(send),
+            SmartContractStateTrei sc => ContractItem(sc, ownership: part == ReserveRecovery.Parts.Tokens),
+            VaultLedgerEntry entry => RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, entry.ContractUid, entry.Balance),
+            _ => null,
+        };
 
         // ── A Recover() and the blocks after it ──────────────────────────────────────────────────────────────────
 
@@ -161,13 +180,19 @@ namespace VerifiedXCore.Data
             // All of its share, or its last. One that fails has no other turn in this block, and the others go on.
             async Task Turn(ReserveRecovery r, long share)
             {
+                RecoveryReceipts.GoesOn(r);
                 try
                 {
                     var (used, waiting) = await GoOn(r, share, block);
                     left -= used;
                     if (waiting) turns.Remove(r);
                 }
-                catch (Exception ex) when (IsTransactionDataFault(ex)) { turns.Remove(r); RecoverPartFailed(r.Reserve, $"{r.Part} after {r.After}", ex); }
+                catch (Exception ex) when (IsTransactionDataFault(ex))
+                {
+                    turns.Remove(r);
+                    RecoveryReceipts.HeldUp(RecoveryReceipt.Holds.AFault);
+                    LogPartFailed(r.Reserve, $"{r.Part} after {r.After}", ex);
+                }
                 if (!r.Open) turns.Remove(r);
             }
             await Turn(chosen[0], left / 2);
@@ -189,6 +214,7 @@ namespace VerifiedXCore.Data
                 if (!all && found.Count == 0)
                 {
                     r.Save();
+                    RecoveryReceipts.HeldUp(RecoveryReceipt.Holds.PaymentsDueFirst);
                     return (units - left, true);
                 }
                 using var vaultFigures = r.Part == ReserveRecovery.Parts.Waiting ? VaultFigureReads.Open(settling: true) : null;
@@ -196,7 +222,7 @@ namespace VerifiedXCore.Data
                 {
                     // What a row's data makes throw does so on every node: that one stays where it is, and the others go on.
                     try { await part.Move(); }
-                    catch (Exception ex) when (IsTransactionDataFault(ex)) { RecoverPartFailed(r.Reserve, $"{r.Part} at {part.Place}", ex); }
+                    catch (Exception ex) when (IsTransactionDataFault(ex)) { RecoverPartFailed(r.Reserve, $"{r.Part} at {part.Place}", ex, ItemOf(r.Part, part.Row)); }
                     r.After = part.Place;
                     left -= part.Units;
                 }
