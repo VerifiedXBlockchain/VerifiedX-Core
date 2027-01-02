@@ -11,6 +11,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// (<see cref="BtcVaultView"/>) is the same on every node and says nothing of what Bitcoin holds beyond it. This compares the two: the last reported
     /// block with the last Bitcoin block this node knows of, its own as a validator, else an Electrum server's. So it is this node's view, given
     /// beside the chain's answer and never in it. Nothing acts on it, and no answer waits for a server: it is made from what was last heard.
+    /// It is about the blocks above the last reported one. A deposit from before its vault was registered, in a block reported by then, is credited by a report of that
+    /// vault's own: whether that one is late is not told here.
     /// </summary>
     public static class BtcReportDelay
     {
