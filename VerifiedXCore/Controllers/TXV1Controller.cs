@@ -616,6 +616,32 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// What this node knows of a transaction: how far it was sent, whether a block of this chain holds it, and whether that block is final.
+        /// Status is one of NotSent, HeldHere (only this node has it), TakenByPeers, Refused, Unknown (check before sending again), InBlock (can
+        /// still be rolled back), Final, or Expired (no block holds it, and none can any more). Only IsFinal says that it is settled on this chain.
+        /// Where more follows than the block that takes it (a payment from a reserve, a recovery, a bridge, a Bitcoin payout), Outcome says how far that is.
+        /// </summary>
+        /// <param name="txHash">The transaction's hash</param>
+        /// <param name="fromBlock">Optional: where to begin to search for an older transaction that was not sent from this node. ContinueFrom in the answer goes on from there</param>
+        /// <returns></returns>
+        [HttpGet("GetTransactionStatus/{txHash}")]
+        public async Task<string> GetTransactionStatus(string txHash, [FromQuery] long? fromBlock = null)
+        {
+            try
+            {
+                txHash = txHash?.Trim() ?? "";
+                if (!TransactionLookUp.IsHash(txHash))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "This is not a transaction's hash: 64 characters, each a digit or a letter from a to f." });
+                return await TransactionLookUp.Find(txHash, fromBlock) is { } answer ? JsonConvert.SerializeObject(answer, Formatting.Indented)
+                    : JsonConvert.SerializeObject(new { Success = false, Status = nameof(TransactionLookUp.Statuses.Unknown), Message = "This node is applying blocks. Ask again in a moment.", Hash = txHash });
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Status = nameof(TransactionLookUp.Statuses.Unknown), Message = $"It could not be looked up: {ApiErrorText.For(ex)}", Hash = txHash });
+            }
+        }
+
+        /// <summary>
         /// Creates a minting tranasctions *Deprecated*
         /// </summary>
         /// <param name="jsonData"></param>

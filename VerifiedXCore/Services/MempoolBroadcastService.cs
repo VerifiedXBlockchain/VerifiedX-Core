@@ -24,7 +24,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Sends a transaction to the peers. Test seam.</summary>
-        internal static Func<Transaction, Task> Send = tx => P2PClient.SendTXMempool(tx);
+        internal static Func<Transaction, Task> Send = tx => TransactionData.SendWaitingAgain(tx);
 
         /// <summary>
         /// Sends one waiting transaction unless it has been sent <paramref name="limit"/> times already or its peers refuse it

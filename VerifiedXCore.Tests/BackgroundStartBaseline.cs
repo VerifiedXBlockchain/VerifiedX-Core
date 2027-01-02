@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
             ["DST/DSTServer.cs"] = 1,
             ["Data/AccountData.cs"] = 2,
             ["Data/StoreRoom.cs"] = 1,
+            ["Data/TransactionData.cs"] = 1, // hears the peers on a later send: its two writes enter DbBackgroundWork
             ["Models/ConnectionHistory.cs"] = 1,
             ["Models/NodeInfo.cs"] = 1,
             ["Models/ReserveAccount.cs"] = 2,

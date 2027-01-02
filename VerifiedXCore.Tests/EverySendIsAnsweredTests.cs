@@ -175,7 +175,7 @@ namespace VerifiedXCore.Tests
             // transactions signed elsewhere: admitted and refused by reason, then RelayOwn
             ["TXV1Controller.SendRawTransaction"] = "raw", ["VBTCController.AdmitRawVbtc"] = "raw", ["VBTCController.SendRawVbtc"] = "raw", ["PrivateRawTxService.SendAsync"] = "raw",
             // what this node sends by itself, with nobody waiting for an answer; what its mempool holds it sends again
-            ["MempoolBroadcastService..cctor"] = "sends what waits again", ["ReserveCallsLeftOut.SendAsync"] = "sends a reserve's call again",
+            ["TransactionData.SendWaitingAgain"] = "sends what waits again", ["ReserveCallsLeftOut.SendAsync"] = "sends a reserve's call again",
             ["SignedRequestCarry..cctor"] = "sends a request that was signed for again", ["SignedRequestCarry.SendAnewAsync"] = "sends a request that was signed for again",
             ["DkgPriorityFee.SendAsync"] = "a paid creation's fee, sent until it is mined", ["EvidenceWatcher.SubmitAsync"] = "a report",
             ["ValidatorService.SendVBTCV2ReactivationTx"] = "sent again until it is mined", ["ValidatorService.SendVBTCV2RegistrationTx"] = "sent again until it is mined",
