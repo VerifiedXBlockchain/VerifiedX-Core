@@ -550,7 +550,7 @@ namespace VerifiedXCore.Controllers
 
         /// <summary>
         /// What the blocks did of a Recover(): what moved, what stayed and why, and how far it is. Kept by this node for the reserves of its
-        /// wallet and for every Recover() sent through it.
+        /// wallet and for every reserve a Recover() was sent for through it.
         /// </summary>
         /// <param name="hashOrAddress">The Recover()'s transaction hash, or the reserve's address for its latest one</param>
         /// <param name="page">Optional: the page of the lists, from 1. Moved has 500 things a page; NotMoved 5,000 that stayed and 5,000 that went to their payees</param>
@@ -561,7 +561,7 @@ namespace VerifiedXCore.Controllers
             try
             {
                 var none = new object();
-                var answer = await RecoveryReceipts.Steady(() => RecoveryReceipts.Find(hashOrAddress, Math.Max(1, page)) ?? none);
+                var answer = await RecoveryReceipts.Steady(() => RecoveryReceipts.Find(hashOrAddress, Math.Max(1, page)) ?? none, tooSoon: () => RecoveryReceipts.AboutToBeApplied(hashOrAddress));
                 return answer == null ? Busy
                     : ReferenceEquals(answer, none) ? JsonConvert.SerializeObject(new { Success = false, Status = nameof(RecoveryReceipts.Statuses.Unknown),
                         Message = "This node has no record of such a Recover(). It keeps those of its wallet's reserves and those sent through it. By the reserve's address it also says whether a recovery goes on." })

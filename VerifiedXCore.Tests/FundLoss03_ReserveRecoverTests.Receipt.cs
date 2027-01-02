@@ -31,6 +31,8 @@ namespace VerifiedXCore.Tests
             public bool Raw;
             public long Height;
             public string Address => Info.Address;
+            /// <summary>Runs once a block is judged, before it is applied.</summary>
+            public Func<Block, Task>? BeforeTheApply;
 
             /// <summary>The Recover() the owner sends, as it waits in the pool.</summary>
             public async Task<Transaction> Sends(string? take = null, string? leave = null)
@@ -53,7 +55,10 @@ namespace VerifiedXCore.Tests
             }
 
             /// <summary>The next block, judged, applied and stored.</summary>
-            public async Task Mined(params Transaction[] txs)
+            public Task Mined(params Transaction[] txs) => MinedAt(TimeUtil.GetTime(), txs);
+
+            /// <summary>The same with a time of its own: a block comes to this node some seconds after it was made.</summary>
+            public async Task MinedAt(long time, params Transaction[] txs)
             {
                 foreach (var tx in txs)
                 {
@@ -61,7 +66,8 @@ namespace VerifiedXCore.Tests
                     Assert.True(ok, why);
                     tx.Height = Height;
                 }
-                var block = new Block { Height = Height, Hash = $"b{Height}", PrevHash = $"b{Height - 1}", StateRoot = "root", Timestamp = TimeUtil.GetTime(), Transactions = txs.ToList() };
+                var block = new Block { Height = Height, Hash = $"b{Height}", PrevHash = $"b{Height - 1}", StateRoot = "root", Timestamp = time, Transactions = txs.ToList() };
+                if (BeforeTheApply is { } between) await between(block);
                 Assert.True(await StateData.UpdateTreis(block));
                 BlockchainData.GetBlocks().InsertSafe(block);
                 Globals.LastBlock = block;
@@ -296,14 +302,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal((taken.Hash, "Complete"), ((string?)(await ReceiptOf(reserve.Address))["Hash"], (string?)(await ReceiptOf(reserve.Address))["Status"]));
         });
 
-        /// <summary>Somebody hands a domain name to the reserve, in the next block.</summary>
-        private static async Task HandedAName(AReserve reserve, string name)
+        /// <summary>Somebody hands a domain name to the reserve: the transaction, in no block yet.</summary>
+        private static Transaction HandsOverAName(AReserve reserve, string name)
         {
             var (key, pub) = NewKey();
             var holder = AccountData.GetHumanAddress(pub);
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder, Balance = 100M, Nonce = 0 });
             Adnr.GetAdnr()!.InsertSafe(new Adnr { Address = holder, Name = name, TxHash = "h", Timestamp = TimeUtil.GetTime() });
-            await reserve.Mined(SignedBy(key.secret.ToString("x"), holder, reserve.Address, TransactionType.ADNR, Globals.ADNRRequiredRBX, new { Function = "AdnrTransfer()" }));
+            return SignedBy(key.secret.ToString("x"), holder, reserve.Address, TransactionType.ADNR, Globals.ADNRRequiredRBX, new { Function = "AdnrTransfer()" });
+        }
+
+        /// <summary>The same, in the next block.</summary>
+        private static async Task HandedAName(AReserve reserve, string name)
+        {
+            await reserve.Mined(HandsOverAName(reserve, name));
             Assert.Equal(reserve.Address, Adnr.GetAdnr()!.FindAll().Single(n => n.Name == name).Address);
         }
 
@@ -321,6 +333,44 @@ namespace VerifiedXCore.Tests
             await HandedAName(reserve, "later.vfx");
             Assert.Equal(before.ToString(), (await ReceiptOf(recover.Hash)).ToString());
             Assert.Equal(new[] { "DomainName|later.vfx|0|Stayed|NeverMoves" }, NotMoved(await Previewed(reserve.Address)));
+        });
+
+        /// <summary>A name that is handed over in the Recover()'s own block, before it or after it, is on the reserve when that block ends, and its receipt says so.</summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task ANameHandedOverInTheSameBlock_IsInTheReceipt(bool raw, bool nameFirst) => await WithAReserve(raw, async reserve =>
+        {
+            var recover = await reserve.Sends();
+            var handed = HandsOverAName(reserve, "same.vfx");
+            await reserve.Mined(nameFirst ? new[] { handed, recover } : new[] { recover, handed });
+            await reserve.ToTheEnd();
+            var receipt = await ReceiptOf(recover.Hash);
+            Assert.Equal("CompleteSomeStayed", (string?)receipt["Status"]);
+            Assert.Equal(new[] { "DomainName|same.vfx|0|Stayed|NeverMoves" }, NotMoved(receipt));
+        });
+
+        /// <summary>A name store that this node cannot read costs the receipt alone: the block is applied in full, and all of it moves.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhenTheNamesCannotBeRead_TheBlockIsApplied_AndOnlyTheReceiptIsLost(bool raw) => await WithAReserve(raw, async reserve =>
+        {
+            var recover = await reserve.Sends();
+            var names = DbContext.DB_DNR.GetCollection(DbContext.RSRV_DNR);
+            var broken = names.Insert(new LiteDB.BsonDocument { ["Address"] = reserve.Address, ["Name"] = "broken.vfx", ["Timestamp"] = "no number" });
+            try
+            {
+                Assert.ThrowsAny<Exception>(() => StateData.NamesOn(new[] { reserve.Address }));
+                await reserve.Mined(recover);                                                                                    // (asserts that it is applied in full)
+                await reserve.ToTheEnd();
+            }
+            finally { names.Delete(broken); }
+            Assert.Equal((0M, 50M - recover.Fee, reserve.Info.RecoveryAddress), (Row(reserve.Address).Balance, Row(reserve.Info.RecoveryAddress).Balance, SmartContractStateTrei.GetSmartContractState(Nft)!.OwnerAddress));
+            var receipt = await ReceiptOf(reserve.Address);
+            Assert.Equal(("Unknown", false), ((string?)receipt["Status"], (bool)receipt["IsListComplete"]!));
         });
 
         /// <summary>
@@ -409,7 +459,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(("Unknown", true), ((string?)receipt["Status"], ((string?)receipt["Message"])!.Contains(text)));
                 Assert.Equal("Unknown", (string?)(await ReceiptOf(reserve.Address))["Status"]);
             }
-            Globals.MemBlocks[recover.Hash] = reserve.Height;
+            Globals.MemBlocks[recover.Hash] = recover.Height;
             try { await Unknown("A block took this Recover()"); }
             finally { Globals.MemBlocks.TryRemove(recover.Hash, out _); }
             Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Hash = Globals.LastBlock.Hash, Timestamp = recover.Timestamp + 1_000 };
@@ -435,6 +485,207 @@ namespace VerifiedXCore.Tests
             Assert.Equal((second.Hash, "Complete"), ((string?)(await ReceiptOf(reserve.Address))["Hash"], (string?)(await ReceiptOf(reserve.Address))["Status"]));
             Assert.Contains(first.Hash, (await ReceiptOf(reserve.Address))["Others"]!.Select(o => (string)o["Hash"]!));
         });
+
+        /// <summary>
+        /// Of two sent one after the other a block takes the first, which was made before the second was signed and comes to this node after
+        /// it. By the address the owner is told what the first moved, now and once no block can take the second any more, and that there is a
+        /// second while one can; and the second's own receipt says which one a block took, and does not ask for a third.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task OfTwoSentOneAfterTheOther_WhenABlockTakesTheFirst_TheAddressShowsWhatItMoved(bool raw, bool inOneBlock) => await WithAReserve(raw, async reserve =>
+        {
+            if (inOneBlock) Globals.BlockWriteLimitHeight = long.MaxValue;
+            var first = await reserve.Sends();
+            await Task.Delay(1_100);
+            var second = await reserve.Sends();
+            Assert.NotEqual(first.Hash, second.Hash);
+            await reserve.MinedAt(first.Timestamp, first);
+            await reserve.ToTheEnd();
+
+            async Task<string> TheFirstByTheAddress()
+            {
+                var receipt = await ReceiptOf(reserve.Address);
+                Assert.Equal((first.Hash, "Complete", 50M - first.Fee), ((string?)receipt["Hash"], (string?)receipt["Status"], (decimal?)receipt["VfxMoved"]));
+                Assert.Equal(new[] { second.Hash }, receipt["Others"]!.Select(o => (string)o["Hash"]!));
+                return (string)receipt["Message"]!;
+            }
+            async Task TheSecondIs(string status, string text)
+            {
+                var receipt = await ReceiptOf(second.Hash);
+                Assert.Equal((second.Hash, status), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+                Assert.Contains(text, (string?)receipt["Message"]);
+                Assert.Contains($"Block {reserve.Height - (inOneBlock ? 1 : 2)} took another Recover() of the reserve since ({first.Hash})", (string?)receipt["Message"]);
+                if (status == "NotInBlock") Assert.DoesNotContain("end another one", (string?)receipt["Message"]);
+            }
+
+            // While a block can still take the second.
+            var said = await TheFirstByTheAddress();
+            Assert.StartsWith("The recovery is complete.", said);
+            Assert.Contains($"({second.Hash}). It is not in a block", said);
+            await TheSecondIs("NotInBlock", "is not in a block yet. Nothing has moved by it.");
+
+            // Once none can: the first one's own nonce is no sign that a block took the second.
+            Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Hash = Globals.LastBlock.Hash, Timestamp = second.Timestamp + 1_000 };
+            Assert.DoesNotContain(second.Hash, await TheFirstByTheAddress());
+            await TheSecondIs("NotInBlock", "no block took it");
+
+            // A block took something more of the reserve's that this node cannot tell: the second, perhaps.
+            var row = Row(reserve.Address);
+            row.Nonce++;
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            Assert.Contains($"({second.Hash}). Whether a block took it", await TheFirstByTheAddress());
+            await TheSecondIs("Unknown", "does not know whether a block took this Recover()");
+
+            // A block is known to have taken the second too, and this node did not note it: then that one is the latest.
+            Globals.MemBlocks[second.Hash] = reserve.Height - 1;
+            try
+            {
+                var receipt = await ReceiptOf(reserve.Address);
+                Assert.Equal((second.Hash, "Unknown"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+                Assert.Contains("did not note what it moved", (string?)receipt["Message"]);
+            }
+            finally { Globals.MemBlocks.TryRemove(second.Hash, out _); }
+        });
+
+        /// <summary>The one a block took was sent through another node, and this node was asked to send a later one: it follows the reserve's from then on.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OfTwoSentThroughTwoNodes_TheOneABlockTook_IsShownByTheAddress(bool inOneBlock) => await WithAReserve(true, async reserve =>
+        {
+            if (inOneBlock) Globals.BlockWriteLimitHeight = long.MaxValue;
+            var elsewhere = await reserve.Sends();
+            DbContext.DB_Reserve.GetCollection<RecoveryReceipt>(RecoveryReceipt.CollectionName).DeleteAll();
+            await Task.Delay(1_100);
+            var here = await reserve.Sends();
+            await reserve.MinedAt(elsewhere.Timestamp, elsewhere);
+            await reserve.ToTheEnd();
+            var receipt = await ReceiptOf(reserve.Address);
+            Assert.Equal((elsewhere.Hash, "Complete"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+            Assert.Contains(here.Hash, (string?)receipt["Message"]);
+        });
+
+        /// <summary>
+        /// Two were sent, and then a block was taken back in which the reserve had called a payment back: its nonce is one less again. A block
+        /// then takes the first, which leaves the reserve at the nonce the second was sent at, and the address shows the first all the same.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task OfTwoSentBeforeARewind_TheOneABlockTook_IsShownByTheAddress(bool raw, bool inOneBlock) => await WithAReserve(raw, async reserve =>
+        {
+            if (inOneBlock) Globals.BlockWriteLimitHeight = long.MaxValue;
+            void Nonce(long nonce) { var row = Row(reserve.Address); row.Nonce = nonce; StateData.GetAccountStateTrei().UpdateSafe(row); }
+            Nonce(1);
+            var first = await reserve.Sends();
+            await Task.Delay(1_100);
+            var second = await reserve.Sends();
+            RecoveryReceipts.ForgetAbove(reserve.Height - 2);
+            Nonce(0);
+            await reserve.Mined(first);
+            await reserve.ToTheEnd();
+            Assert.Equal((1L, 1L), (Row(reserve.Address).Nonce, RecoveryReceipt.Of(second.Hash)!.NonceBefore));
+            var receipt = await ReceiptOf(reserve.Address);
+            Assert.Equal((first.Hash, "Complete"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+            Assert.Contains($"({second.Hash}). It is not in a block", (string?)receipt["Message"]);
+            Assert.Contains($"({first.Hash})", (string?)(await ReceiptOf(second.Hash))["Message"]);
+        });
+
+        /// <summary>An old block applied again, whose Recover() is older than those that are kept of another wallet's reserve: nothing of it is kept.</summary>
+        [Fact]
+        public async Task ARecoverOlderThanThoseKept_LeavesNothingBehind_WhenItsBlockIsAppliedAgain() => await WithAReserve(true, async reserve =>
+        {
+            var old = await reserve.Sends();
+            for (var i = 1; i <= RecoveryReceipt.KeptOfOthers; i++)
+                RecoveryReceipt.InBlock($"{i:x64}", reserve.Address, reserve.Info.RecoveryAddress, reserve.Height + 100 + i, "b", signedAt: i, ownReserve: false, nonceAfter: i, blockTime: i);
+            await reserve.Mined(old);
+            await reserve.ToTheEnd();
+            Assert.Equal(reserve.Info.RecoveryAddress, SmartContractStateTrei.GetSmartContractState(Nft)!.OwnerAddress);
+            Assert.Null(RecoveryReceipt.Of(old.Hash));
+            Assert.Empty(RecoveryReceiptPart.Rows().FindAll());
+            Assert.Equal(RecoveryReceipt.KeptOfOthers, RecoveryReceipt.OfReserve(reserve.Address).Count);
+        });
+
+        /// <summary>A later one that was sent once the first was complete is the latest, as its owner knows of the first; and the first again when no block takes it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneSentAfterAnotherWasComplete_IsShownByTheAddress(bool raw) => await WithAReserve(raw, async reserve =>
+        {
+            var first = await reserve.Sends();
+            await reserve.Mined(first);
+            await reserve.ToTheEnd();
+            var row = Row(reserve.Address);
+            row.Balance = 0.01M;
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            await Task.Delay(1_100);
+            var second = await reserve.Sends();
+            var receipt = await ReceiptOf(reserve.Address);
+            Assert.Equal((second.Hash, "NotInBlock"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+            Assert.DoesNotContain(first.Hash, (string?)receipt["Message"]);
+            Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Hash = Globals.LastBlock.Hash, Timestamp = second.Timestamp + 1_000 };
+            receipt = await ReceiptOf(reserve.Address);
+            Assert.Equal((first.Hash, "Complete"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
+            Assert.Contains("Send another one.", (string?)(await ReceiptOf(second.Hash))["Message"]);
+        });
+
+        /// <summary>
+        /// A block's transactions are known as mined a moment before it is applied. A receipt asked for in between waits for the apply, by the
+        /// hash and by the address; it does not say that this node failed to note what the block did. Where the apply failed, it does.
+        /// </summary>
+        [Fact]
+        public async Task BetweenABlockAndItsApply_AReceiptWaits() => await WithAReserve(true, async reserve =>
+        {
+            await reserve.Mined();
+            var recover = await reserve.Sends();
+            var asked = Array.Empty<Task<string>>();
+            reserve.BeforeTheApply = async block =>
+            {
+                BlockValidatorService.UpdateMemBlocks(block);
+                asked = new[] { recover.Hash, reserve.Address }.Select(of => Task.Run(() => new RSV1Controller().GetRecoveryReceipt(of))).ToArray();
+                await Task.Delay(300);
+                Assert.All(asked, a => Assert.False(a.IsCompleted));
+            };
+            try
+            {
+                await reserve.Mined(recover);
+                reserve.BeforeTheApply = null;
+                Assert.Equal(2, asked.Length);
+                Assert.All(await Task.WhenAll(asked), answer => Assert.Equal((recover.Hash, "InProgress"), ((string?)JObject.Parse(answer)["Hash"], (string?)JObject.Parse(answer)["Status"])));
+
+                var next = reserve.Height;
+                RecoveryReceipt.ForgetAbove(0);                                                                                  // its block was not noted
+                Globals.MemBlocks[recover.Hash] = next;
+                Assert.Contains("Ask again in a moment", await new RSV1Controller().GetRecoveryReceipt(recover.Hash));
+                StateTreiStatusService.SetIncompleteApply("a write of that block failed");
+                try { Assert.Contains("did not note what it moved", (string?)(await ReceiptOf(recover.Hash))["Message"]); }
+                finally { StateTreiStatusService.SetSynced(next - 1); }
+            }
+            finally { Globals.MemBlocks.TryRemove(recover.Hash, out _); }
+        });
+
+        /// <summary>An answer that was read while the state began to be made anew is not given: it is read again once the state is there.</summary>
+        [Fact]
+        public async Task AnAnswerReadAsTheStateIsMadeAnew_IsReadAgain()
+        {
+            var reads = 0;
+            try
+            {
+                var answer = await RecoveryReceipts.Steady(() =>
+                {
+                    if (++reads > 1) return "after";
+                    Globals.IsResyncing = true;
+                    _ = Task.Run(async () => { await Task.Delay(200); Globals.IsResyncing = false; });
+                    return "from half of it";
+                });
+                Assert.Equal(("after", 2), (answer, reads));
+            }
+            finally { Globals.IsResyncing = false; }
+        }
 
         /// <summary>
         /// Before the height at which such a token stays behind alone, it stops the recovery: the preview names it and says so, and the
@@ -487,7 +738,7 @@ namespace VerifiedXCore.Tests
         {
             var hash = new string('7', 64);
             BlockchainData.GetBlocks().InsertSafe(new Block { Height = 5, Hash = "b5", Transactions = new List<Transaction>() });
-            RecoveryReceipt.InBlock(hash, _reserve, _recoveryAddress, 5, "b5", signedAt: 1, ownReserve: true);
+            RecoveryReceipt.InBlock(hash, _reserve, _recoveryAddress, 5, "b5", signedAt: 1, ownReserve: true, nonceAfter: 1, blockTime: 1);
             RecoveryReceiptPart.Keep(hash, 5, "b5", "", "4|", Enumerable.Range(0, RecoveryReceipts.NotMovedPageSize + 10)
                 .Select(i => RecoveryItem.Of(RecoveryItem.Kinds.WaitingPayment, $"{i:x64}", 1M, RecoveryItem.Outcomes.ToPayee))
                 .Append(RecoveryItem.Of(RecoveryItem.Kinds.Token, "t:1", 5M, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.RecoveryAddressFull)).ToList());
@@ -529,7 +780,7 @@ namespace VerifiedXCore.Tests
             {
                 RecoveryReceipt.Sent($"{i:x64}", _reserve, _recoveryAddress, nonceBefore: 0, signedAt: i, now: i, deadBefore: 0);
                 RecoveryReceiptPart.Keep($"{i:x64}", i, $"b{i}", "", "4|", new List<RecoveryItem> { RecoveryItem.Of(RecoveryItem.Kinds.Vfx, "", 1M) });
-                RecoveryReceipt.InBlock($"{i:x64}", _reserve, _recoveryAddress, i, $"b{i}", signedAt: i, own);
+                RecoveryReceipt.InBlock($"{i:x64}", _reserve, _recoveryAddress, i, $"b{i}", signedAt: i, own, nonceAfter: i, blockTime: i);
             }
             var kept = own ? 2 * RecoveryReceipt.KeptOfOthers : RecoveryReceipt.KeptOfOthers;
             Assert.Equal(kept, RecoveryReceipt.OfReserve(_reserve).Count);

@@ -9,7 +9,7 @@ namespace VerifiedXCore.Services
     /// What a reserve's Recover() moved, what stayed and why, for its owner: a Recover() that is sent says nothing of it, and from
     /// Globals.BlockWriteLimitHeight it takes several blocks. The apply notes here what it does as it does it
     /// (StateData.Recoveries), and once a block is applied in full the notes of the recoveries this node follows are kept
-    /// (<see cref="RecoveryReceipt"/>): those of this wallet's reserves and those sent through this node. Nothing here decides
+    /// (<see cref="RecoveryReceipt"/>): those of this wallet's reserves and of the reserves one was sent for through this node. Nothing here decides
     /// anything for the chain, and a fault of it is logged: the receipt then says that it does not know.
     /// </summary>
     internal static class RecoveryReceipts
@@ -30,7 +30,7 @@ namespace VerifiedXCore.Services
 
         private sealed class BlockNotes
         {
-            public long Height;
+            public long Height, Time;
             public string Hash = "";
             public bool InFull;
             /// <summary>The block's Recover()s this node follows: whether the reserve is this wallet's, and the time of the recovery signature.</summary>
@@ -55,12 +55,12 @@ namespace VerifiedXCore.Services
             _block = null;
             try
             {
-                var notes = new BlockNotes { Height = block.Height, Hash = block.Hash ?? "" };
+                var notes = new BlockNotes { Height = block.Height, Time = block.Timestamp, Hash = block.Hash ?? "" };
                 foreach (var tx in block.Transactions ?? Enumerable.Empty<Transaction>())
                 {
                     if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Hash) || !SameBlockDebitGuard.IsReserveRecover(tx, block.Height)) continue;
                     var own = ReserveAccount.GetReserveAccountsDb()?.Find(DbQuery.EQ("Address", tx.FromAddress)).Any(a => a.Address == tx.FromAddress) == true;
-                    if (own || RecoveryReceipt.Of(tx.Hash) != null) notes.Followed[tx.Hash] = (own, SignedAt(tx));
+                    if (own || RecoveryReceipt.OfReserve(tx.FromAddress).Count > 0) notes.Followed[tx.Hash] = (own, SignedAt(tx));
                 }
                 _block = notes;
             }
@@ -130,7 +130,11 @@ namespace VerifiedXCore.Services
         {
             var hash = notes.Hash ?? RecoveryReceipt.OfReserve(notes.Reserve).Find(r => r.Height == notes.Begun)?.Id;
             if (hash == null) return; // not followed
-            if (notes.Hash != null) RecoveryReceipt.InBlock(hash, notes.Reserve, notes.Recovery, block.Height, block.Hash, notes.SignedAt, notes.OwnReserve);
+            if (notes.Hash != null)
+            {
+                RecoveryReceipt.InBlock(hash, notes.Reserve, notes.Recovery, block.Height, block.Hash, notes.SignedAt, notes.OwnReserve, NonceOrNone(notes.Reserve), block.Time);
+                if (RecoveryReceipt.Of(hash) == null) return; // an old block applied again: later ones are kept
+            }
             else RecoveryReceipt.HeldUp(hash, notes.HeldUpBy);
             if (notes.Hash != null || notes.Items.Count > 0 || notes.From != notes.To)
                 RecoveryReceiptPart.Keep(hash, block.Height, block.Hash, notes.From, notes.To, notes.Items);
@@ -149,9 +153,11 @@ namespace VerifiedXCore.Services
         private static long NonceOf(string reserve) => StateData.GetSpecificAccountStateTrei(reserve) is { } row && row.Key == reserve ? row.Nonce : 0;
 
         /// <summary>The nonce of a reserve in the state, read before its transaction goes into the pool (<see cref="RecoveryReceipt.NonceBefore"/>).</summary>
-        internal static long NonceBefore(Transaction tx)
+        internal static long NonceBefore(Transaction tx) => tx.TransactionType == TransactionType.RESERVE && tx.FromAddress != null ? NonceOrNone(tx.FromAddress) : 0;
+
+        private static long NonceOrNone(string reserve)
         {
-            try { return tx.TransactionType == TransactionType.RESERVE && tx.FromAddress != null ? NonceOf(tx.FromAddress) : 0; }
+            try { return NonceOf(reserve); }
             catch (Exception) { return 0; } // the receipt then says sooner that it does not know
         }
 
@@ -183,8 +189,9 @@ namespace VerifiedXCore.Services
         internal const int PageSize = 500, NotMovedPageSize = 5_000;
 
         /// <summary>The answer of <paramref name="read"/>, made between two blocks; null when blocks are applied without a pause, or the state is being made anew.</summary>
+        /// <param name="tooSoon">Asked once it is read: whether the answer is not to be given yet.</param>
         internal const int SteadyMilliseconds = 3_000;
-        internal static async Task<T?> Steady<T>(Func<T> read) where T : class
+        internal static async Task<T?> Steady<T>(Func<T> read, Func<bool>? tooSoon = null) where T : class
         {
             for (var watch = System.Diagnostics.Stopwatch.StartNew(); watch.ElapsedMilliseconds < SteadyMilliseconds;)
             {
@@ -192,27 +199,35 @@ namespace VerifiedXCore.Services
                 if (round % 2 == 0 && !Globals.IsResyncing)
                 {
                     var answer = read();
-                    if (Interlocked.Read(ref _round) == round && !Globals.IsResyncing) return answer;
+                    if (tooSoon?.Invoke() != true && Interlocked.Read(ref _round) == round && !Globals.IsResyncing) return answer;
                 }
                 await Task.Delay(50);
             }
             return null;
         }
 
+        /// <summary>A block took one that is asked for, and its apply is only about to begin: what it does will be noted in a moment. Not where the apply failed.</summary>
+        internal static bool AboutToBeApplied(string hashOrAddress) => Asked(hashOrAddress).Exists(r => r.Height == 0 && Globals.MemBlocks.TryGetValue(r.Id, out var height)
+            && height > StateData.StateAppliedThrough && !StateTreiStatusService.HoldsStateAppliedThroughDown());
+
+        private static bool IsReserve(string hashOrAddress) => hashOrAddress.StartsWith("xRBX", StringComparison.Ordinal);
+        private static List<RecoveryReceipt> Asked(string hashOrAddress) => IsReserve(hashOrAddress) ? RecoveryReceipt.OfReserve(hashOrAddress)
+            : RecoveryReceipt.Of(hashOrAddress.ToLowerInvariant()) is { } one ? new() { one } : new();
+
         /// <summary>The receipt of a Recover() by its hash, or of a reserve's latest by the reserve's address. Null when this node knows of none.</summary>
         internal static object? Find(string hashOrAddress, int page)
         {
-            if (!hashOrAddress.StartsWith("xRBX", StringComparison.Ordinal))
-                return RecoveryReceipt.Of(hashOrAddress.ToLowerInvariant()) is { } one ? View(one, page) : null;
-            var rows = RecoveryReceipt.OfReserve(hashOrAddress);
+            var rows = Asked(hashOrAddress);
+            if (!IsReserve(hashOrAddress)) return rows.Count > 0 ? View(rows[0], page) : null;
             var chain = ReserveRecovery.Rows().FindById(ReserveRecovery.IdOf(hashOrAddress));
             var noted = rows.Find(r => r.Height > 0);
             // One that no block is known to have taken is the latest only when it was signed after those that were, and could still be or may have been.
-            if (chain?.Open != true && rows.Find(r => r.Height == 0 && (!Dead(r) || MayBeTaken(r)) && r.SignedAt > Math.Max(noted?.SignedAt ?? 0, chain?.Timestamp ?? 0)) is { } sent)
-                return View(sent, page, rows);
+            var sent = chain?.Open == true ? null : rows.Find(r => r.Height == 0 && (!Dead(r) || MayBeTaken(r, rows)) && r.SignedAt > (noted?.SignedAt ?? 0));
+            // Where a block took another after it was sent, what moved is in that one's receipt: this one is mentioned there, unless a block took it too.
+            if (sent != null && sent.SignedAt > (chain?.Timestamp ?? 0) && (noted?.TakenSince(sent) != true || TakenUnnoted(sent))) return View(sent, page, rows);
             if (chain != null && (noted == null || noted.Height < chain.Height))
-                return View(new RecoveryReceipt { Reserve = chain.Reserve, Recovery = chain.Recovery, Height = chain.Height }, page, rows); // from another node, or from before this one followed it
-            return (noted ?? rows.FirstOrDefault()) is { } latest ? View(latest, page, rows) : null;
+                return View(new RecoveryReceipt { Reserve = chain.Reserve, Recovery = chain.Recovery, Height = chain.Height }, page, rows, sent); // from another node, or from before this one followed it
+            return (noted ?? rows.FirstOrDefault()) is { } latest ? View(latest, page, rows, sent) : null;
         }
 
         /// <summary>No block can take it any more.</summary>
@@ -221,11 +236,18 @@ namespace VerifiedXCore.Services
         /// <summary>A block took it, and this node did not note what it did.</summary>
         private static bool TakenUnnoted(RecoveryReceipt r) => r.Height == 0 && Globals.MemBlocks.ContainsKey(r.Id);
 
-        /// <summary>The same, or it cannot be told: its time is over, and a block took something of the reserve's since it was sent.</summary>
-        private static bool MayBeTaken(RecoveryReceipt r) => TakenUnnoted(r) || (r.Height == 0 && Dead(r) && NonceOf(r.Reserve) > r.NonceBefore);
+        /// <summary>
+        /// The same, or it cannot be told: its time is over, and a block took something of the reserve's since it was sent, besides the
+        /// Recover()s this node noted (<paramref name="all"/>: those of the reserve). Each transaction a block takes of it counts its nonce up by one.
+        /// </summary>
+        private static bool MayBeTaken(RecoveryReceipt r, List<RecoveryReceipt> all) => TakenUnnoted(r) || (r.Height == 0 && Dead(r) && NonceOf(r.Reserve) - r.NonceBefore > all.Count(other => other.TakenSince(r)));
 
-        private static object View(RecoveryReceipt receipt, int page, List<RecoveryReceipt>? all = null)
+        /// <param name="all">Those of the reserve, when it was asked for by its address.</param>
+        /// <param name="sent">Another that was sent from here, and that no block is known to have taken.</param>
+        private static object View(RecoveryReceipt receipt, int page, List<RecoveryReceipt>? all = null, RecoveryReceipt? sent = null)
         {
+            var ofReserve = all ?? (receipt.Height == 0 ? RecoveryReceipt.OfReserve(receipt.Reserve) : new());
+            var taken = receipt.Height == 0 ? ofReserve.Find(r => r.TakenSince(receipt)) : null; // the last of those a block took instead of it
             var latest = ReserveRecovery.Rows().FindById(ReserveRecovery.IdOf(receipt.Reserve)); // the reserve's, whichever of its Recover()s is asked for
             var frozen = latest?.Open == true;
             var chain = receipt.Height != 0 && latest?.Height == receipt.Height ? latest : null;
@@ -276,13 +298,16 @@ namespace VerifiedXCore.Services
             notMoved.AddRange(toPayees);
 
             var onReserve = counts.GetValueOrDefault(Outcomes.Stayed) + counts.GetValueOrDefault(Outcomes.ToReserve);
-            var status = receipt.Height == 0 ? MayBeTaken(receipt) ? Statuses.Unknown : Statuses.NotInBlock
+            var status = receipt.Height == 0 ? MayBeTaken(receipt, ofReserve) ? Statuses.Unknown : Statuses.NotInBlock
                 : ended ? onReserve > 0 ? Statuses.CompleteSomeStayed : waiting.Count > 0 ? Statuses.WaitingForHandover : Statuses.Complete
                 : chain?.Open == true ? Statuses.InProgress : Statuses.Unknown;
             return new
             {
                 Success = true,
-                Message = Says(status, receipt, chain, known, onReserve, waiting.Count)
+                Message = Says(status, receipt, chain, known, onReserve, waiting.Count, another: taken == null)
+                    + (taken == null ? "" : $" Block {taken.Height} took another Recover() of the reserve since ({taken.Id}): its receipt says what moved and what stayed.")
+                    + (sent == null ? "" : $" Another Recover() was sent from this node ({sent.Id}). " + (MayBeTaken(sent, ofReserve) ? "Whether a block took it, this node does not know."
+                        : "It is not in a block. One can still take it until ten minutes after it was signed, and it would then move what the reserve holds by that time."))
                     + (frozen && chain == null ? $" {(receipt.Height > 0 ? "Another" : "A")} recovery of the reserve goes on, since block {latest!.Height}: until it ends the reserve is frozen, and another Recover() is refused." : ""),
                 Status = status.ToString(),
                 Hash = receipt.Id.Length == 0 ? null : receipt.Id,
@@ -305,15 +330,15 @@ namespace VerifiedXCore.Services
             };
         }
 
-        private static string Says(Statuses status, RecoveryReceipt receipt, ReserveRecovery? chain, bool known, int onReserve, int waiting)
+        private static string Says(Statuses status, RecoveryReceipt receipt, ReserveRecovery? chain, bool known, int onReserve, int waiting, bool another)
         {
             var vaults = waiting > 0 ? $" {waiting} vault(s) are locked to the recovery address and change hands by themselves once their newest deposits are buried deep enough in Bitcoin." : "";
             const string due = " A payment or transfer that was settled before the recovery came to it is its payee's.";
             const string notNoted = " This node has not noted all that its blocks moved (it was not following the recovery then, or did not apply those blocks itself), so what is listed here may not be all.";
             return status switch
             {
-                Statuses.NotInBlock when Dead(receipt) => "This Recover() was sent from this node, and no block took it while its recovery signature was valid (ten minutes). Nothing moved by it. Send another one.",
-                Statuses.NotInBlock => "This Recover() was sent from this node and is not in a block yet. Nothing has moved. Its recovery signature is valid for ten minutes: if no block takes it by then, send another one.",
+                Statuses.NotInBlock when Dead(receipt) => "This Recover() was sent from this node, and no block took it while its recovery signature was valid (ten minutes). Nothing moved by it." + (another ? " Send another one." : ""),
+                Statuses.NotInBlock => "This Recover() was sent from this node and is not in a block yet. Nothing has moved by it." + (another ? " Its recovery signature is valid for ten minutes: if no block takes it by then, send another one." : ""),
                 Statuses.InProgress => $"The recovery goes on. Block {receipt.Height} moved the VFX and the tokens that had room; still to move: {StillToMove(chain!.Part)}. Until it ends the reserve is frozen: it sends nothing, and another Recover() is refused."
                     + (receipt.HeldUpBy switch
                     {

@@ -218,7 +218,7 @@ namespace VerifiedXCore.Tests
             var sent = Recover(Reserve, Recovery);
             sent.Timestamp = TimeUtil.GetTime();
             RecoveryReceipts.Sent(sent, RecoveryReceipts.NonceBefore(sent));
-            RecoveryReceipt.InBlock(sent.Hash, Reserve, Recovery, tip.Height, tip.Hash, sent.Timestamp, ownReserve: true);
+            RecoveryReceipt.InBlock(sent.Hash, Reserve, Recovery, tip.Height, tip.Hash, sent.Timestamp, ownReserve: true, nonceAfter: 1, blockTime: sent.Timestamp);
             RecoveryReceipts.ForgetAbove(tip.Height - 1);
             Assert.Equal("NotInBlock", (string?)(await Receipt(sent.Hash))["Status"]);
         }
@@ -284,13 +284,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// However many payments are due first, a preview looks through so many of them and no more, and not before it comes to the
+        /// However many payments are due first, and however long their Data, a preview looks through so much of them and no more, and not before it comes to the
         /// contracts; where there are more, it says that one of those it lists as moving may go to a payee.
         /// </summary>
         [Theory]
-        [InlineData(-1, false)]
-        [InlineData(0, true)]
-        public async Task ThePreview_LooksThroughSoManyDueTransfers_AndSaysWhenThereAreMore(int more, bool cut)
+        [InlineData(false, -1, false)]
+        [InlineData(false, 0, true)]
+        [InlineData(true, 0, false)]
+        [InlineData(true, 1, true)]
+        public async Task ThePreview_LooksThroughSoManyDueTransfers_AndSaysWhenThereAreMore(bool byTheirData, int more, bool cut)
         {
             Globals.ReserveSettlementHeight = Rule;
             _seed = () => Holding(Reserve, Recovery, 0, 2, 0, 1);
@@ -303,8 +305,11 @@ namespace VerifiedXCore.Tests
                 ConfirmTimestamp = due, UnlockTime = due, TransactionType = type, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
             };
             var rows = ReserveTransactions.GetReserveTransactionsDb()!;
-            rows.InsertBulkSafe(Enumerable.Range(0, StateData.MostDueRead + more).Select(i => Waits(TimeOf(2), $"{i:x64}", TransactionType.TX, null)).ToList());
-            rows.InsertSafe(Waits(TimeOf(2) + 1, new string('f', 64), TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{nft}\",\"ToAddress\":\"{Payee}\"}}]"));
+            var transfer = $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{nft}\",\"ToAddress\":\"{Payee}\"}}]";
+            rows.InsertBulkSafe(byTheirData // four, whose Data and the transfer's come to the limit
+                ? Enumerable.Range(0, 4).Select(i => Waits(TimeOf(2), $"{i:x64}", TransactionType.TX, new string('x', StateData.MostDueDataRead / 4 - (i == 0 ? transfer.Length - more : 0)))).ToList()
+                : Enumerable.Range(0, StateData.MostDueRead + more).Select(i => Waits(TimeOf(2), $"{i:x64}", TransactionType.TX, null)).ToList());
+            rows.InsertSafe(Waits(TimeOf(2) + 1, new string('f', 64), TransactionType.NFT_TX, transfer));
 
             var (listed, warnings, from) = (new List<string>(), new List<(bool Contracts, string? Text)>(), (string?)null);
             do
@@ -314,8 +319,8 @@ namespace VerifiedXCore.Tests
                 warnings.Add((page["NotMoved"]!.Concat(page["Moved"]!).Any(i => (string?)i["Kind"] is "Contract" or "Vault"), (string?)page["Warning"]));
                 from = (string?)page["More"];
             } while (from != null);
-            Assert.InRange(warnings.Count, 2, 20);
-            Assert.Null(warnings[0].Text);                                                                          // all of it payments: nothing there depends on it
+            Assert.InRange(warnings.Count, byTheirData ? 1 : 2, 20);
+            if (!byTheirData) Assert.Null(warnings[0].Text);                                                        // all of it payments: nothing there depends on it
             Assert.Equal(cut, Assert.Single(warnings, w => w.Contracts).Text?.Contains("may go to the payee") == true);
             Assert.Contains($"Contract|{nft}|0|{(cut ? "Moved" : "ToPayee")}|", listed);
         }
