@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AWrongPassword_DoesNotUnlock()
         {
-            var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet("not the password") + "]")[0];
+            var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(new() { Password = "not the password" }) + "]")[0];
 
             Assert.Equal("Fail", (string?)result["Result"]);
             Assert.Equal(0, Globals.EncryptPassword.Length);
@@ -72,7 +72,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task TheWalletPassword_StillUnlocks()
         {
-            var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
+            var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(new() { Password = WalletPw }) + "]")[0];
 
             Assert.Equal("Success", (string?)result["Result"]);
             Assert.True(Globals.EncryptPassword.Length > 0);
@@ -90,12 +90,12 @@ namespace VerifiedXCore.Tests
 
                 // A node that neither validates nor holds a share of a vault key with coins: until the timer next runs.
                 Globals.ValidatorAddress = "";
-                var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
+                var result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(new() { Password = WalletPw }) + "]")[0];
                 Assert.Equal("Password has been stored for about 10 minutes.", (string?)result["Message"]);
 
                 // A validator's is not cleared by the timer.
                 Globals.ValidatorAddress = "xValidator";
-                result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(WalletPw) + "]")[0];
+                result = JArray.Parse("[" + await new V1Controller().GetDecryptWallet(new() { Password = WalletPw }) + "]")[0];
                 Assert.Equal("Password has been stored while this node validates.", (string?)result["Message"]);
             }
             finally

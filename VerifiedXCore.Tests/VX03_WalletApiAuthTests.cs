@@ -104,8 +104,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
         }
 
-        // Only UnlockWallet itself may run while the API-password window is closed. V1 also routes
-        // api/V1/{somePassword}/{action}, so a first segment that reads "unlockwallet" must not open it.
+        // Only UnlockWallet itself may run while the API-password window is closed: no address that merely begins with it
+        // does, nor one in the form that used to carry the password (api/V1/{API password}/{action}).
         [Theory]
         [InlineData("/api/V1/unlockwallet/SendTransaction/xFrom/xTo/1")]
         [InlineData("/api/V1/UnlockWallet/GetPrivateKey/xAddr")]
@@ -121,11 +121,10 @@ namespace VerifiedXCore.Tests
 
             var r = await server.CreateClient().GetAsync(path);
 
-            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.Equal(HttpStatusCode.Gone, r.StatusCode);
         }
 
-        // However many empty segments follow, routing picks the catch-all V1 action, not UnlockWallet: refused, and the
-        // wallet's encryption-password state is untouched.
+        // However many empty segments follow: refused, and the wallet's encryption-password state is untouched.
         [Theory]
         [InlineData("/api/V1/unlockwallet/GetEncryptedPassword///")]
         [InlineData("/api/V1/unlockwallet/GetEncryptedPassword////")]
@@ -139,7 +138,7 @@ namespace VerifiedXCore.Tests
 
             var r = await server.CreateClient().GetAsync(path);
 
-            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.Equal(HttpStatusCode.Gone, r.StatusCode);
             Assert.Equal(before, Globals.EncryptPassword?.Length ?? 0);
         }
 
@@ -154,20 +153,19 @@ namespace VerifiedXCore.Tests
 
             var r = await server.CreateClient().SendAsync(Post(path, "{}"));
 
-            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.Equal(HttpStatusCode.Gone, r.StatusCode);
         }
 
         [Theory]
-        [InlineData("/api/V1/UnlockWallet/some-password")]
-        [InlineData("/api/v1/unlockwallet/some-password/")]
-        [InlineData("/api/V1/UnlockWallet/GetWalletInfo")] // the literal UnlockWallet route wins: "GetWalletInfo" is the password
+        [InlineData("/api/V1/UnlockWallet")]
+        [InlineData("/api/v1/unlockwallet/")]
         public async Task VX03_ApiPasswordWindowClosed_UnlockWallet_StillReachable(string path)
         {
             Startup.APIEnabled = true;
             Globals.APIUnlockTime = DateTime.UtcNow.AddMinutes(-1);
             using var server = NewServer();
 
-            var r = await server.CreateClient().GetAsync(path);
+            var r = await server.CreateClient().SendAsync(Post(path, "{\"Password\":\"some-password\"}"));
 
             Assert.Equal(HttpStatusCode.OK, r.StatusCode);
             Assert.Contains("No password has been configured.", await r.Content.ReadAsStringAsync());
@@ -182,7 +180,7 @@ namespace VerifiedXCore.Tests
 
             var r = await server.CreateClient().SendAsync(new HttpRequestMessage(HttpMethod.Head, "/api/V1/UnlockWallet/some-password"));
 
-            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.Equal(HttpStatusCode.Gone, r.StatusCode);
         }
 
         [Fact]

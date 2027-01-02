@@ -18,7 +18,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("tkapi/[controller]")]
-    [Route("tkapi/[controller]/{somePassword?}")]
     [ApiController]
     public class TKV2Controller : ControllerBase
     {

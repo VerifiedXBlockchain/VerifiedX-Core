@@ -12,7 +12,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("api/[controller]")]
-    [Route("api/[controller]/{somePassword?}")]
     [ApiController]
     public class V2Controller : ControllerBase
     {
