@@ -209,7 +209,7 @@ namespace VerifiedXCore.Controllers
             try
             {
                 var withdrawal = WalletVbtcService.GetWithdrawalPin(scUID, requestHash);
-                return Ok(new { success = withdrawal != null, withdrawal, message = withdrawal == null ? "No such withdrawal on a vault the chain watches." : null });
+                return Ok(new { success = withdrawal != null, withdrawal, bitcoinReporting = Bitcoin.Attestation.BtcReportDelay.Withdrawal(scUID, requestHash), message = withdrawal == null ? "No such withdrawal on a vault the chain watches." : null });
             }
             catch (Exception ex) { return StatusCode(500, new { success = false, message = ApiErrorText.For(ex) }); }
         }

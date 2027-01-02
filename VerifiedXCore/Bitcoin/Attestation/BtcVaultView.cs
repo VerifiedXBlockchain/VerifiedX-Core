@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             message != null && (message.StartsWith(WaitingForPinMarker, StringComparison.Ordinal)
                 || message.StartsWith(VBTCService.AwaitingConfirmationMarker, StringComparison.Ordinal));
 
-        private static string Stored(string? scUID) =>
+        internal static string Stored(string? scUID) =>
             string.IsNullOrEmpty(scUID) ? "" : SmartContractStateTrei.GetSmartContractState(scUID)?.SmartContractUID ?? scUID;
 
         private static decimal Btc(long sats) => sats / BtcAttestBalance.SatsPerBtc;
@@ -407,6 +407,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SmartContractUID = Stored(scUID),
                 WithdrawalRequestHash = requestHash,
                 Withdrawal = row == null ? null : Describe(row),
+                // This node's own view, apart from the chain's answer above: whether the report it waits for is late.
+                BitcoinReporting = BtcReportDelay.Withdrawal(scUID, requestHash),
             };
         }
 
