@@ -226,7 +226,9 @@ namespace VerifiedXCore.Services
 
         private static object View(RecoveryReceipt receipt, int page, List<RecoveryReceipt>? all = null)
         {
-            var chain = receipt.Height == 0 ? null : ReserveRecovery.Rows().FindById(ReserveRecovery.IdOf(receipt.Reserve)) is { } row && row.Height == receipt.Height ? row : null;
+            var latest = ReserveRecovery.Rows().FindById(ReserveRecovery.IdOf(receipt.Reserve)); // the reserve's, whichever of its Recover()s is asked for
+            var frozen = latest?.Open == true;
+            var chain = receipt.Height != 0 && latest?.Height == receipt.Height ? latest : null;
             var (moved, notMoved, toPayees) = (new List<RecoveryItem>(), new List<RecoveryItem>(), new List<RecoveryItem>());
             var counts = new Dictionary<Outcomes, int>();
             var vaults = new Dictionary<string, RecoveryItem>(StringComparer.Ordinal); // those that wait to change hands
@@ -280,7 +282,8 @@ namespace VerifiedXCore.Services
             return new
             {
                 Success = true,
-                Message = Says(status, receipt, chain, known, onReserve, waiting.Count),
+                Message = Says(status, receipt, chain, known, onReserve, waiting.Count)
+                    + (frozen && chain == null ? $" {(receipt.Height > 0 ? "Another" : "A")} recovery of the reserve goes on, since block {latest!.Height}: until it ends the reserve is frozen, and another Recover() is refused." : ""),
                 Status = status.ToString(),
                 Hash = receipt.Id.Length == 0 ? null : receipt.Id,
                 receipt.Reserve,
@@ -288,7 +291,7 @@ namespace VerifiedXCore.Services
                 receipt.Height,
                 // Whether what is listed is all that the blocks so far did.
                 IsListComplete = known,
-                IsReserveFrozen = chain?.Open == true,
+                IsReserveFrozen = frozen,
                 StillToMove = chain?.Open == true ? StillToMove(chain.Part) : null,
                 VfxMoved = known ? vfx : (decimal?)null,
                 Counts = counts.ToDictionary(c => c.Key.ToString(), c => c.Value),
@@ -297,7 +300,7 @@ namespace VerifiedXCore.Services
                 Page = page,
                 // Of the longest of the lists: one that is shorter is empty on the last pages.
                 Pages = Math.Max(Math.Max(1, (movedSeen + PageSize - 1) / PageSize), (Math.Max(stayedSeen, payeesSeen) + NotMovedPageSize - 1) / NotMovedPageSize),
-                NextSteps = NextSteps(outcomes, inProgress: chain?.Open == true),
+                NextSteps = NextSteps(outcomes, inProgress: frozen),
                 Others = all?.Where(r => r.Id != receipt.Id).Select(r => new { Hash = r.Id, r.Height }).ToList(),
             };
         }
@@ -419,7 +422,7 @@ namespace VerifiedXCore.Services
             var another = reasons.Overlaps(new[] { Reasons.RecoveryAddressFull, Reasons.SumTooLarge, Reasons.NamedToLeave, Reasons.Failed, Reasons.NotAtThatHeight, Reasons.Stopped }) || gaveWay;
             if (reasons.Contains(Reasons.NeverMoves)) steps.Add("For the domain name there is nothing to do: it stays on the reserve, and holds nothing else back.");
             if (!another) return steps;
-            if (inProgress) steps.Add("Wait until this recovery is complete: another Recover() is refused until then.");
+            if (inProgress) steps.Add("Wait until the recovery that goes on is complete: another Recover() is refused until then.");
             if (reasons.Contains(Reasons.RecoveryAddressFull))
                 steps.Add(RecoveryTokens.Active((Globals.LastBlock?.Height ?? 0) + 1)
                     ? $"For the tokens that found no room: name in another Recover() which of them come (take) and which tokens of the recovery address give way to them (leave), up to {RecoveryTokens.MaxNames} each way. Without names the wallet picks ones the recovery address cannot send on."

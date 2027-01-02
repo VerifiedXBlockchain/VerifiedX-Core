@@ -350,10 +350,16 @@ namespace VerifiedXCore.Tests
             Same(after, Rows());
         }
 
-        /// <summary>A position whose sum is too large cannot be moved, on any node: the rest goes on, and the receipt shows the one that stayed.</summary>
-        [Fact]
-        public async Task APartThatFailsToMove_IsShown_AndWhatToDoAboutIt()
+        /// <summary>
+        /// A position whose sum is too large cannot be moved, on any node, in turn or at once: the preview says so before, the rest goes on, and
+        /// the receipt shows the one that stayed. So it does with one whose contract is not there, of which the preview knows nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task APartThatFailsToMove_IsShown_AndWhatToDoAboutIt(bool inTurn)
         {
+            if (!inTurn) Globals.BlockWriteLimitHeight = long.MaxValue;
             _seed = () =>
             {
                 Holding(Reserve, Recovery, 0, 3, 5, 3);
@@ -364,15 +370,23 @@ namespace VerifiedXCore.Tests
             _seed();
             InTheWallet(Reserve);
             await MineTo(Recovers - 1);
+            var tooLarge = $"Vbtc|{Uid((int)Vaults + 1)}|0.5|Stayed|SumTooLarge";
+            var preview = await Preview(Reserve);
+            Assert.Null((string?)preview["More"]);
+            Assert.Equal(tooLarge, Short(Assert.Single(preview["NotMoved"]!)));
+            var gone = Uid((int)Vaults + 2);
+            if (inTurn) Assert.Equal(1, SmartContractStateTrei.GetSCST()!.DeleteManySafe(c => c.SmartContractUID == gone));
             var recover = Recover(Reserve, Recovery);
             await Mine(recover);
             await MineToTheEnd();
             var receipt = await Receipt(recover.Hash);
             Assert.Equal("CompleteSomeStayed", (string?)receipt["Status"]);
-            Assert.Equal($"Vbtc|{Uid((int)Vaults + 1)}|0.5|Stayed|Failed", Short(Assert.Single(receipt["NotMoved"]!)));
-            Assert.Equal(2, receipt["Moved"]!.Count(i => (string?)i["Kind"] == "Vbtc"));
+            Assert.Equal(inTurn ? new[] { tooLarge, $"Vbtc|{Uid((int)Vaults + 2)}|0.5|Stayed|Failed" } : new[] { tooLarge.Replace("|0.5|", "|0|") },
+                receipt["NotMoved"]!.Select(Short).OrderBy(i => i, StringComparer.Ordinal));
+            Assert.Equal(inTurn ? 1 : 2, receipt["Moved"]!.Count(i => (string?)i["Kind"] == "Vbtc"));
             var steps = receipt["NextSteps"]!.Select(s => (string)s!).ToList();
-            Assert.Contains("tries it again", steps[0]);
+            Assert.Contains("while that address holds so much of it", steps[0]);
+            Assert.Equal(inTurn, steps.Any(s => s.Contains("tries it again")));
             Assert.Contains("send 0.01 VFX to the reserve", steps[^1]);
         }
 

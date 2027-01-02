@@ -2580,7 +2580,7 @@ namespace VerifiedXCore.Data
                                 {
                                     NoteApplyStepFailed(height, ex);
                                     ErrorLogUtility.LogError($"Recover failed to sweep vBTC balance on {sc.SmartContractUID}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
-                                    RecoveryReceipts.Note(RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, sc.SmartContractUID, outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.Failed));
+                                    RecoveryReceipts.Note(RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, sc.SmartContractUID, outcome: RecoveryItem.Outcomes.Stayed, reason: WhyAPositionStayed(ex)));
                                 }
                             }
                         }
@@ -2614,6 +2614,8 @@ namespace VerifiedXCore.Data
         private static RecoveryItem PositionItem(string uid, decimal amount, bool moved) => moved ? RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, uid, amount)
             : RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, uid, amount, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.Failed);
 
+        private static RecoveryItem.Reasons WhyAPositionStayed(Exception ex) => ex is OverflowException ? RecoveryItem.Reasons.SumTooLarge : RecoveryItem.Reasons.Failed;
+
         private static RecoveryItem PartItem(string part, RecoveryItem.Reasons reason = RecoveryItem.Reasons.Failed) =>
             RecoveryItem.Of(RecoveryItem.Kinds.Part, "", outcome: RecoveryItem.Outcomes.Stayed, reason: reason, name: part);
 
@@ -2628,7 +2630,7 @@ namespace VerifiedXCore.Data
         private static void RecoverPartFailed(string reserve, string part, Exception ex, RecoveryItem? what = null)
         {
             LogPartFailed(reserve, part, ex);
-            RecoveryReceipts.Note(what?.As(RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.Failed) ?? PartItem(part));
+            RecoveryReceipts.Note(what?.As(RecoveryItem.Outcomes.Stayed, what.Kind == RecoveryItem.Kinds.Vbtc ? WhyAPositionStayed(ex) : RecoveryItem.Reasons.Failed) ?? PartItem(part));
         }
 
         private static void LogPartFailed(string reserve, string part, Exception ex) =>

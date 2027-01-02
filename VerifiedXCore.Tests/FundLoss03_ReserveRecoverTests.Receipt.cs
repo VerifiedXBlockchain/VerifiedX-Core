@@ -255,7 +255,16 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(gaveWay, NotMoved(preview));
                 var second = await reserve.Sends(names.Take, names.Leave);
                 await reserve.Mined(second);
+                // While it goes on, the first one's receipt does not send the owner into a refusal: the reserve is frozen, whichever is asked for.
+                var earlier = await ReceiptOf(first.Hash);
+                Assert.Equal(("CompleteSomeStayed", true), ((string?)earlier["Status"], (bool)earlier["IsReserveFrozen"]!));
+                Assert.Contains("Another recovery of the reserve goes on", (string?)earlier["Message"]);
+                Assert.StartsWith("Wait until the recovery that goes on is complete", Steps(earlier)[0]);
                 await reserve.ToTheEnd();
+                earlier = await ReceiptOf(first.Hash);
+                Assert.False((bool)earlier["IsReserveFrozen"]!);
+                Assert.DoesNotContain("Another recovery", (string?)earlier["Message"]);
+                Assert.DoesNotContain(Steps(earlier), s => s.StartsWith("Wait until"));
                 var receipt = await ReceiptOf(reserve.Address);
                 Assert.Equal((second.Hash, "CompleteSomeStayed"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
                 Assert.Equal(gaveWay, NotMoved(receipt));
@@ -420,6 +429,8 @@ namespace VerifiedXCore.Tests
             await reserve.Mined(second);
             var goesOn = await ReceiptOf(reserve.Address);
             Assert.Equal((second.Hash, "InProgress", true), ((string?)goesOn["Hash"], (string?)goesOn["Status"], (bool)goesOn["IsReserveFrozen"]!));
+            var other = await ReceiptOf(first.Hash);
+            Assert.Equal((true, true), ((bool)other["IsReserveFrozen"]!, ((string?)other["Message"])!.Contains(" A recovery of the reserve goes on")));
             await reserve.ToTheEnd();
             Assert.Equal((second.Hash, "Complete"), ((string?)(await ReceiptOf(reserve.Address))["Hash"], (string?)(await ReceiptOf(reserve.Address))["Status"]));
             Assert.Contains(first.Hash, (await ReceiptOf(reserve.Address))["Others"]!.Select(o => (string)o["Hash"]!));

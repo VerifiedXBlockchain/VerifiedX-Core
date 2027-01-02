@@ -95,6 +95,8 @@ namespace VerifiedXCore.Data
                         if (item.Amount <= payees) continue;
                         item = RecoveryItem.Of(item.Kind, item.Id, item.Amount - payees);
                     }
+                    if (r.Part == ReserveRecovery.Parts.Positions && !LedgerIntegrityRules.AddsWithoutOverflow(PositionOf(item.Id, to), item.Amount))
+                        item = item.As(RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.SumTooLarge);
                     items.Add(item);
                 }
                 if (all) (r.Part, r.After) = (r.Part + 1, "");
@@ -114,6 +116,10 @@ namespace VerifiedXCore.Data
                     _ = token.Balance + HeldOf(recovery, token.SmartContractUID);
             return MovesWhole(row, height);
         }
+
+        /// <summary>What an address holds of a vault's vBTC: the entry its credit is added to.</summary>
+        private static decimal PositionOf(string vault, string address) =>
+            Bitcoin.Attestation.VaultLedgerStore.Entries().FindById(Bitcoin.Attestation.VaultLedgerStore.EntryId(vault, address))?.Balance ?? 0M;
 
         private static decimal HeldOf(AccountStateTrei? row, string token) => row?.TokenAccounts?.FirstOrDefault(t => t?.SmartContractUID == token)?.Balance ?? 0M;
 
