@@ -68,8 +68,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 entry.UsedUtc = now;
                 entry.Above = above;
-                // The reports went back (a Bitcoin reorganisation took some of them away): the list lacks what they covered, so it is made again now.
-                if (above < entry.Last?.Above) (entry.Last, entry.Failed, entry.NextUtc) = (null, false, default);
+                // Made again now: a list made above a later block, when the reports went back (a Bitcoin reorganisation took some away), for it lacks what those covered; and one
+                // with as many transactions as are kept, once all of them are reported, for it lacks the ones after them.
+                if (entry.Last is { } made && (above < made.Above || made.Transactions.Count >= MostOfAnAddress && above >= made.Transactions[^1].Height))
+                    (entry.Last, entry.Failed, entry.NextUtc) = (null, false, default);
                 if (!entry.Queued && now >= entry.NextUtc)
                 {
                     entry.Queued = true;

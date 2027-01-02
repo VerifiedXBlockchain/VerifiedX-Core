@@ -540,6 +540,28 @@ namespace VerifiedXCore.Tests
             Assert.Equal(deposit.GetHash().ToString(), (string)Assert.Single((JArray)said["WaitingTransactions"]!)["BitcoinTxid"]!);
         }
 
+        /// <summary>Of a busy address only the earliest transactions are kept. Once reports have covered all of those, the list is made again: the ones after them can be late too.</summary>
+        [Fact]
+        public async Task WhenAllThatIsKeptOfABusyAddressIsReported_TheListIsMadeAgain()
+        {
+            var vault = await FundedVault();
+            _btc.MineEmpty(36);
+            var at = _btc.Mine(Pay(vault.Script, 250_000));
+            for (var i = 0; i < VaultAddressLookups.MostOfAnAddress; i++) _heard.Lists(vault.Address, i.ToString("x64"), at);
+            var (after, later) = (new string('b', 64), at + 10);
+            _heard.Lists(vault.Address, after, later);
+            _heard.Tip(later + BtcAttestRules.Depth);
+            SaysNothing(await Vault(vault.Uid));
+            Assert.Single(_heard.Asked);
+
+            await Report(at);
+            _heard.Tip(later + Late);
+            var said = await Vault(vault.Uid);
+            Assert.Equal((BtcReportDelay.Delayed, later), ((string)said["Status"]!, (long)said["LateSinceBitcoinHeight"]!));
+            Assert.Equal(after, (string)Assert.Single((JArray)said["WaitingTransactions"]!)["BitcoinTxid"]!);
+            Assert.Equal(2, _heard.Asked.Count); // once more, and not at every answer
+        }
+
         /// <summary>A transaction that gave the vault no coin and is no payment the chain has fixed is not called a deposit: it can be Bitcoin leaving the vault.</summary>
         [Fact]
         public async Task ATransactionThatGaveTheVaultNothing_IsNotCalledADeposit()
