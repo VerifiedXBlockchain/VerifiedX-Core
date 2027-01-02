@@ -317,13 +317,66 @@ namespace VerifiedXCore.Tests
                 (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = ("", false, false); // as a start finds them
                 StartupService.SetValidator();
                 Assert.Equal(turnedOnAgain ? v.Address : "", Globals.ValidatorAddress);
-                if (!turnedOnAgain) return; // StartupValidatorProcess does nothing without one
+                // StartupValidatorProcess does nothing without one. Named in config.txt it is set all the same, with validating off.
+                Globals.ValidatorAddress = v.Address;
 
                 CleanAtStart();
                 Assert.Equal(hash, Assert.Single(PooledExitsOf(v)).Hash);
                 Assert.True(ValidatorService.KeepsQuietAfterExit());
                 TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash); // mined
-                Assert.False(ValidatorService.KeepsQuietAfterExit());
+                Assert.Equal(!turnedOnAgain, ValidatorService.KeepsQuietAfterExit());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers) = prior;
+            }
+        }
+
+        /// <summary>
+        /// The operator's last act counts. Turned on while the stop still waits for the peers' answers, the validator stays on and announces
+        /// itself once the exit is mined. Turned off once more while that exit waits, it stays off and quiet, though a second exit is not sent.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task AValidatorTurnedOnAndOffAroundItsExit_DoesAsItWasToldLast(bool byTurnOff, bool offOnceMore)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                var api = new VerifiedXCore.Controllers.V1Controller();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Validators.Validator.GetAll().InsertSafe(new Validators { Address = v.Address, UniqueName = "v", NodeIP = "SELF", IsActive = true });
+                Globals.ValidatorAddress = v.Address;
+                string? turnedOn = null;
+                TransactionData.HearPeers = async _ =>
+                {
+                    turnedOn = await api.TurnOnValidator(v.Address);
+                    return new P2PClient.RelayAnswers(0, 0, 0);
+                };
+
+                var answer = byTurnOff ? await api.TurnOffValidator("now") : await new VerifiedXCore.Bitcoin.Controllers.VBTCController().ExitValidator(v.Address);
+
+                Assert.Contains("Success! The requested account has been turned on", turnedOn);
+                var exit = Assert.Single(PooledExitsOf(v));
+                Assert.Contains(exit.Hash, answer);
+                Assert.DoesNotContain("has stopped validating", answer);
+                Assert.True(ValidatorService.IsValidating(v.Address));
+                Assert.NotNull(Validators.Validator.GetAll().FindOne(x => x.Address == v.Address)); // what it signs with
+                if (offOnceMore)
+                {
+                    TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(0, 0, 0));
+                    await Task.Delay(1100); // a later second: another exit, not the same one again
+                    Assert.Contains("was NOT sent", await api.TurnOffValidator("now"));
+                    Assert.False(ValidatorService.IsValidating(v.Address));
+                }
+
+                Assert.True(ValidatorService.KeepsQuietAfterExit()); // while the exit waits
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == exit.Hash); // mined
+                Assert.Equal(offOnceMore, ValidatorService.KeepsQuietAfterExit());
             }
             finally
             {

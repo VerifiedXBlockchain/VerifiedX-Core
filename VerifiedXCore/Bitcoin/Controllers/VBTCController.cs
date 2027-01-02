@@ -564,9 +564,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (string.IsNullOrWhiteSpace(address))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Address is required" });
-                var validating = AccountData.GetSingleAccount(address.Trim())?.IsValidating == true; // the exit switches it off
+                var validating = VerifiedXCore.Services.ValidatorService.IsValidating(address.Trim());
                 var (ok, message) = await VerifiedXCore.Services.ValidatorService.SendValidatorExit(address.Trim());
-                var stopped = ok && validating;
+                // The exit switched it off: on again, it was turned on while the peers were waited for, and stays so.
+                var stopped = ok && validating && !VerifiedXCore.Services.ValidatorService.IsValidating(address.Trim());
                 if (stopped)
                     await VerifiedXCore.Services.ValidatorService.DoMasterNodeStop();
                 return JsonConvert.SerializeObject(new

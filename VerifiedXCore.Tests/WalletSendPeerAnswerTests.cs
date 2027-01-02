@@ -708,6 +708,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal($"Smart contract {hash} has been published. {NotRelayedAnswer.Warning(notRelayed[0])}", NotRelayedAnswer.MarkText($"Smart contract {hash} has been published", notRelayed));
             Assert.Equal(NotRelayedAnswer.Warning(notRelayed[0]), NotRelayedAnswer.MarkText(hash, notRelayed)); // a bare hash: the warning names it
             Assert.Equal($"[\"{hash}\"]", NotRelayedAnswer.MarkText($"[\"{hash}\"]", notRelayed)); // a list: the headers say it
+            // A route that answers a failure with no transaction of its own: the one that was made is named all the same.
+            Assert.Equal(hash, (string?)JObject.Parse(NotRelayedAnswer.MarkText("{\"Success\":false,\"Message\":\"refused\",\"Hash\":null}", notRelayed))["Hash"]);
+            Assert.Equal(hash, (string?)JObject.Parse(NotRelayedAnswer.MarkText("{\"success\":false,\"message\":\"refused\",\"hash\":null}", notRelayed))["hash"]);
             // A JSON answer of the request that sent it is marked though it names no hash (the request's own note).
             var unnamed = JObject.Parse(NotRelayedAnswer.MarkText("{\"Success\":true}", notRelayed));
             Assert.Equal(hash, (string?)unnamed["Hash"]);

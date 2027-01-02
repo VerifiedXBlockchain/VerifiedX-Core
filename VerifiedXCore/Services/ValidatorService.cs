@@ -217,6 +217,8 @@ namespace VerifiedXCore.Services
             catch { /* best-effort */ }
         }
 
+        internal static bool IsValidating(string address) => AccountData.GetSingleAccount(address)?.IsValidating == true;
+
         private static bool ExitWaits(string address) =>
             TransactionData.GetPool()?.FindOne(x => x.FromAddress == address && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) != null;
 
@@ -250,9 +252,10 @@ namespace VerifiedXCore.Services
 
                 // An exit waiting from before the restart is kept, not cleaned: the operator asked for it. Sending it switched
                 // validating off, so a node that starts with it on was started again since: it is quiet only while the exit waits
-                // (KeepsQuietAfterExit). One sent in this run, before the chain was synced, is not touched.
+                // (KeepsQuietAfterExit). Off, with the address from config.txt say, it is quiet for good. An exit sent in this
+                // run, before the chain was synced, is not touched.
                 if (!Globals.ValidatorExitSent && ExitWaits(Globals.ValidatorAddress))
-                    ValidatingAgain();
+                    (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (true, IsValidating(Globals.ValidatorAddress));
                 var staleTxTypes = new[]
                 {
                     TransactionType.VBTC_V2_VALIDATOR_REGISTER,
@@ -1251,6 +1254,7 @@ namespace VerifiedXCore.Services
         public static async Task<string?> DoMasterNodeStop(bool sendExit)
         {
             string? exitNote = null;
+            var startedAgain = false;
             if (sendExit)
             {
                 try
@@ -1260,6 +1264,7 @@ namespace VerifiedXCore.Services
                     foreach (var address in validating)
                     {
                         var (ok, message) = await SendValidatorExit(address);
+                        startedAgain = ok && IsValidating(address); // the exit switched it off: turned on while the peers were waited for
                         exitNote = ok
                             ? $"Exit transaction {(TransactionData.NotRelayedNoteFor(message) is { } waits ? $"accepted by this node for {address}: {message}; {NotRelayedAnswer.Warning(waits)}" : $"sent for {address}: {message}.")} Its {ValidatorRequiredAmount()} VFX stake unlocks {ValidatorBond.WaitForAnExitNowWords} after the exit is mined."
                             : !ValidatorBond.Active((Globals.LastBlock?.Height ?? 0) + 1) ? message
@@ -1271,7 +1276,7 @@ namespace VerifiedXCore.Services
                     exitNote = $"The exit transaction was NOT sent: {ex.Message}";
                 }
             }
-            await DoMasterNodeStop();
+            if (!startedAgain) await DoMasterNodeStop();
             return exitNote;
         }
 
@@ -1279,6 +1284,7 @@ namespace VerifiedXCore.Services
         {
             try
             {
+                Globals.ValidatorStartedAfterExit = false; // an exit that waits is the last word again (KeepsQuietAfterExit)
                 var accounts = AccountData.GetAccounts();
                 var myAccounts = accounts.FindAll().ToList();
 

@@ -163,7 +163,7 @@ namespace VerifiedXCore.Utilities
             answer[Name("Relayed")] = false;
             answer[Name("RelayStatus")] = hit.Status;
             answer[Name("WaitsInMempool")] = hit.WaitsInMempool;
-            if (!answer.ContainsKey(Name("Hash")))
+            if (answer[Name("Hash")] is null)
                 answer[Name("Hash")] = hit.Hash;
             answer[Name("PeersAccepted")] = hit.Answers.Took;
             answer[Name("PeersRefused")] = hit.Answers.Refused;
