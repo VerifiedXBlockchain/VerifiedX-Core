@@ -6,7 +6,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR.Client;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.BrowserWalletServices;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
@@ -107,6 +109,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal($"{warning} Complete the withdrawal once it is mined.", Said("Withdrawal request has been broadcasted. Complete the withdrawal once it is mined."));
             Assert.Equal(warning, Said("Transaction has been broadcasted."));
             Assert.Equal(hash, Said(hash));
+        }
+
+        /// <summary>
+        /// A send this node's own mempool refuses, answered through <see cref="TransactionData.SubmitOwnTransaction"/> (a vault's move, evidence, a
+        /// cancellation vote): its id and that it was not sent are in the answer. One this node sends by itself marks no answer.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASendTheOwnMempoolRefuses_IsNamedInTheAnswer_WhenARouteWaitsForIt(bool byARoute)
+        {
+            var tx = SignedTransfer();
+            TransactionData.GetPool().InsertBulkSafe(Enumerable.Range(0, 200).Select(i => new Transaction // more than a sender may have waiting
+            {
+                Hash = $"waiting{i}", FromAddress = _sender.Address, ToAddress = _recipient, Nonce = 1_000 + i, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), TransactionRating = TransactionRating.A, Signature = "x", Data = "",
+            }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            string? refused = null;
+            var answer = JObject.Parse((string)((ObjectResult)await ThroughTheApiFilter("VBTC", "RequestS3CVaultMove", async () =>
+            {
+                refused = await TransactionData.SubmitOwnTransaction(tx, _sender.Address, tx.Fee + tx.Amount, waitForAPeer: byARoute);
+                return new ObjectResult(new JObject { ["Success"] = refused == null, ["Message"] = refused }.ToString());
+            })).Value!);
+
+            Assert.StartsWith(TransactionData.MempoolRefusedPrefix, refused);
+            Assert.Equal((false, refused), ((bool)answer["Success"]!, (string?)answer["Message"]));
+            Assert.Equal(byARoute ? (tx.Hash, "NotSent") : (null, null), ((string?)answer["Hash"], (string?)answer["RelayStatus"]));
+            Assert.False(Pooled(tx.Hash));
+        }
+
+        /// <summary>An answer about several sends (a withdrawal's share of each vault): each part is marked for its own transaction, also when another failed.</summary>
+        [Fact]
+        public void EachPartOfAnAnswerAboutSeveralSends_IsMarkedForItsOwnTransaction()
+        {
+            string Hash(char c) => new(c, 64);
+            var notes = new[]
+            {
+                new TransactionData.NotRelayedNote(Hash('a'), true, new P2PClient.RelayAnswers(0, 2, 0)),
+                new TransactionData.NotRelayedNote(Hash('b'), true, new P2PClient.RelayAnswers(0, 0, 1)),
+            };
+            VBTCService.MultiWithdrawalCompletionResult Share(string? tx) => new() { SmartContractUID = "vault", Success = tx != null, VFXTxHash = tx, ErrorMessage = tx == null ? "refused" : null };
+            var answer = JObject.Parse(NotRelayedAnswer.MarkText(JsonConvert.SerializeObject(new
+            {
+                Success = false, Message = "3/4 withdrawal share(s) paid", Results = new[] { Share(Hash('a')), Share(Hash('b')), Share(Hash('c')), Share(null) },
+            }), notes));
+
+            Assert.Equal(new[] { "Refused", "Unknown", null, null }, answer["Results"]!.Select(r => (string?)r["RelayStatus"]));
+            Assert.Equal(new[] { Hash('a'), Hash('b'), null, null }, answer["Results"]!.Select(r => (string?)r["Hash"]));
+            Assert.Equal(new[] { NotRelayedAnswer.Warning(notes[0]), NotRelayedAnswer.Warning(notes[1]), null, null }, answer["Results"]!.Select(r => (string?)r["Warning"]));
         }
 
         /// <summary>The same raw transaction submitted again is relayed again, waited for, and answered by what the peers say then.</summary>

@@ -77,6 +77,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal(JTokenType.Null, status["Relayed"]!.Type);
         }
 
+        /// <summary>Sent again (raw, by its owner) the lock is answered anew: the run shows what the peers said last, and is completed once one took it.</summary>
+        [Fact]
+        public async Task ALockSentAgain_IsShownByWhatThePeersSaidLast()
+        {
+            await LockAnswered(new P2PClient.RelayAnswers(0, 2, 0));
+            Assert.Equal("Refused", (string?)Status()["RelayStatus"]);
+
+            TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(0, 0, 2));
+            Assert.Null(await TransactionData.RelayOwn(Lock(), pooled: true));
+            var status = Status();
+            Assert.Equal(("LockWaiting", "Unknown"), ((string)status["Status"]!, (string)status["RelayStatus"]!));
+
+            TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(1, 1, 0));
+            Assert.Null(await TransactionData.RelayOwn(Lock(), pooled: true));
+            status = Status();
+            Assert.Equal("Completed", (string?)status["Status"]);
+            Assert.Equal((JTokenType.Null, JTokenType.Null), (status["Relayed"]!.Type, status["Warning"]!.Type));
+        }
+
+        /// <summary>The run's earlier transactions (the companion's creation, the withdrawal request) are shown the same way, and the run goes on as it was.</summary>
+        [Fact]
+        public async Task AnEarlierTransactionSentAgain_IsNoLongerShownAsRefused_OnceAPeerTookIt()
+        {
+            TransactionData.GetPool().InsertSafe(Lock());
+            TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(0, 2, 0));
+            await TransactionData.RelayOwn(Lock(), pooled: true);
+            (_run.Status, _run.NotRelayed) = (S3CAutoBridgeStatus.WithdrawingFromS3C, TransactionData.NotRelayedNoteFor(LockTx));
+            Assert.Equal("Refused", (string?)Status()["RelayStatus"]);
+
+            TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(1, 0, 0));
+            await TransactionData.RelayOwn(Lock(), pooled: true);
+            var status = Status();
+            Assert.Equal(("WithdrawingFromS3C", JTokenType.Null), ((string)status["Status"]!, status["Relayed"]!.Type));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

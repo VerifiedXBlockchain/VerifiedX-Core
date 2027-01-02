@@ -43,7 +43,7 @@ namespace VerifiedXCore.Bitcoin.Models
         public string? LockId { get; set; }                            // once Bridging
         public string? LockTxHash { get; set; }                        // the lock's VFX transaction
         /// <summary>What the peers answered this run's latest transaction when none of them took it, until it is mined; null otherwise.</summary>
-        internal VerifiedXCore.Data.TransactionData.NotRelayedNote? NotRelayed { get; set; }
+        internal VerifiedXCore.Data.TransactionData.NotRelayedNote? NotRelayed;
         public string? Error { get; set; }                             // failure / abandon reason
 
         public long StartedTimestamp { get; set; }

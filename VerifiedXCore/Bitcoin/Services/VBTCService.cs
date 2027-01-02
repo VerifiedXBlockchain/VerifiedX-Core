@@ -4066,6 +4066,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     finally { OneBridgeLockAtATime.Release(); }
                     if (notSent != null)
                     {
+                        TransactionData.NoteNotSent(lockTx, notSent);
                         SCLogUtility.Log($"vBTC V2 Bridge Lock TX not admitted to the mempool: {scUID}: {notSent}", "VBTCService.CreateBridgeLockTx()");
                         return (false, notSent, string.Empty);
                     }

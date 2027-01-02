@@ -208,7 +208,12 @@ namespace VerifiedXCore.Tests
             Assert.Empty(Waiting(owner));
             Assert.Empty(net.Asked); // no peer was given it
             Assert.Equal(0, QueuedUploads(uid));
-            if (full) Assert.Equal((false, "NotSent"), ((bool)answer["WaitsInMempool"]!, (string)answer["RelayStatus"]!));
+            // The one that was made is named: refused by the mempool, or as the wallet lists it when it was kept as failed (a sale's is not kept).
+            var kept = TransactionData.GetAll().FindAll().SingleOrDefault(x => x.FromAddress == owner && x.TransactionStatus == TransactionStatus.Failed);
+            Assert.Equal(!full && route == "TransferNFT", kept != null);
+            if (kept != null) Assert.Equal(kept.Hash, (string?)answer["Hash"]);
+            if (!full && kept == null) Assert.Null(answer["RelayStatus"]);
+            else Assert.Equal((false, "NotSent", 64), ((bool)answer["WaitsInMempool"]!, (string)answer["RelayStatus"]!, ((string)answer["Hash"]!).Length));
         }
 
         /// <summary>
@@ -265,6 +270,7 @@ namespace VerifiedXCore.Tests
             else
             {
                 Assert.Contains("was not sent", (string)answer["Message"]!);
+                Assert.Equal((Assert.Single(TransactionData.GetAll().FindAll(), x => x.FromAddress == reserve.Address).Hash, "NotSent"), ((string?)answer["Hash"], (string?)answer["RelayStatus"]));
                 Assert.Empty(Waiting(reserve.Address));
                 Assert.Equal(0, QueuedUploads(uid));
             }

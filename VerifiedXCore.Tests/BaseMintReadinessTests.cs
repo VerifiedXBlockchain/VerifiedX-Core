@@ -433,6 +433,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0.7M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
         }
 
+        /// <summary>A lock this node's own mempool refuses is answered as not sent, with its id, and keeps nothing back of the balance.</summary>
+        [Fact]
+        public async Task ALockTheOwnMempoolRefuses_IsAnsweredAsNotSent_WithItsId()
+        {
+            TransactionData.GetPool().InsertBulkSafe(Enumerable.Range(0, 200).Select(i => new Transaction // more than a sender may have waiting
+            {
+                Hash = $"waiting{i}", FromAddress = _holder.Address, ToAddress = "xSomeone", Nonce = 1_000 + i, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+            }));
+
+            var answer = JObject.Parse((string)((Microsoft.AspNetCore.Mvc.ObjectResult)await WalletSendPeerAnswerTests.ThroughTheApiFilter("VBTC", "BridgeToBase",
+                async () => new Microsoft.AspNetCore.Mvc.ObjectResult(await new VBTCController().BridgeToBase(new VBTCBridgeLockPayload
+                {
+                    SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = 0.7M, EvmDestination = "0x" + new string('3', 40),
+                })))).Value!);
+
+            Assert.False(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Contains(TransactionData.MempoolRefusedPrefix, answer.Value<string>("Message"));
+            Assert.Equal(("NotSent", 64), (answer.Value<string>("RelayStatus"), answer.Value<string>("Hash")!.Length));
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
         /// <summary>The same for two that read the balance at the same moment: one is made, one is refused, whichever comes first.</summary>
         [Fact]
         public async Task TwoBridgesOfTheSameBalance_AtTheSameMoment_MakeOneLock()

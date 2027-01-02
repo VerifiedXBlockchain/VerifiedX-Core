@@ -46,6 +46,8 @@ namespace VerifiedXCore.Data
 
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            // Kept as failed it was made and never sent: the answer of the request that made it names it, as the wallet's list does.
+            if (transaction.TransactionStatus == TransactionStatus.Failed) NoteNotSent(transaction, "it failed before it was sent");
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
@@ -436,7 +438,11 @@ namespace VerifiedXCore.Data
         /// background sender leaves it false: its transaction waits in the mempool, which sends it again.</param>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit, bool waitForAPeer = false)
         {
-            if (await PoolOwnTransaction(transaction, balanceAddress, debit) is { } refused) return refused;
+            if (await PoolOwnTransaction(transaction, balanceAddress, debit) is { } refused)
+            {
+                if (waitForAPeer) NoteNotSent(transaction, refused);
+                return refused;
+            }
             if (waitForAPeer)
                 return await RelayOwn(transaction, pooled: true) is { } notSent ? NotSentMessage(transaction, notSent) : null;
             await VerifiedXCore.P2P.P2PClient.SendTXMempool(transaction);
@@ -524,14 +530,15 @@ namespace VerifiedXCore.Data
             {
                 // Which limit of its sender kept it out, when one did: what the owner can do about it.
                 var why = MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } limit ? $"{NotPooledWords} ({limit.TrimEnd('.')})" : NotPooledWords;
-                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why);
+                NoteNotSent(transaction, why);
                 ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {why}.", "TransactionData.RelayOwn()");
                 return new OwnRelay(false, false, why, why);
             }
             var answers = await HearPeers(transaction);
             if (answers.NoneTookReason() is not { } noneTook)
             {
-                NotRelayed.TryRemove(transaction.Hash, out _); // of an earlier send of it
+                // What was noted of an earlier send of it gives way, and whoever keeps that note finds out (TakenSince).
+                if (NotRelayed.ContainsKey(transaction.Hash)) NotRelayed[transaction.Hash] = (null, Environment.TickCount64);
                 return new OwnRelay(true, true, null, null);
             }
             // Looked at again after the wait: a block may have taken it out of the mempool meanwhile. One that cannot be looked up
@@ -567,9 +574,16 @@ namespace VerifiedXCore.Data
         /// answers from the notes of its own request (NotRelayedAnswer), not from these. At most <see cref="NotRelayedKept"/>
         /// are kept, the oldest given up first.
         /// </summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (NotRelayedNote Note, long AtMs)> NotRelayed = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (NotRelayedNote? Note, long AtMs)> NotRelayed = new();
         internal const int NotRelayedKept = 1024;
         internal const long NotRelayedKeptMs = 10 * 60 * 1000;
+
+        /// <summary>Notes a transaction that was made and not sent to any peer, for the answer of the request that made it: its id and <paramref name="why"/>.</summary>
+        internal static void NoteNotSent(Transaction transaction, string why)
+        {
+            if (!string.IsNullOrEmpty(transaction.Hash))
+                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why.TrimEnd('.'));
+        }
 
         private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool, string? whyNotPooled = null)
         {
@@ -586,6 +600,9 @@ namespace VerifiedXCore.Data
 
         /// <summary>What is known of an own transaction no peer took, by its hash (null when a peer took it, or it is long gone).</summary>
         public static NotRelayedNote? NotRelayedNoteFor(string hash) => NotRelayed.TryGetValue(hash, out var held) ? held.Note : null;
+
+        /// <summary>Whether a peer took an own transaction on a later send of it, after none had (false when it is long gone).</summary>
+        internal static bool TakenSince(string hash) => NotRelayed.TryGetValue(hash, out var held) && held.Note == null;
 
         /// <summary>Sends a transaction to the peers and hears their answers (P2PClient.SendTXMempoolAndHear). Test seam.</summary>
         internal static Func<Transaction, Task<VerifiedXCore.P2P.P2PClient.RelayAnswers>> HearPeers = VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear;

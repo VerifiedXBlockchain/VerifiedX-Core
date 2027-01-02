@@ -56,18 +56,27 @@ namespace VerifiedXCore.Bitcoin.Services
         public static S3CAutoBridgeState? GetStatus(string orchestrationId)
         {
             if (!_orchestrations.TryGetValue(orchestrationId, out var s)) return null;
+            HearAgain(s);
             SettleLock(s);
             return s;
         }
 
+        /// <summary>The run's transaction may have been sent again since none of the peers took it: what they answered last is what the run shows.</summary>
+        private static void HearAgain(S3CAutoBridgeState s)
+        {
+            if (s.NotRelayed is not { } note) return;
+            var latest = TransactionData.TakenSince(note.Hash) ? null : TransactionData.NotRelayedNoteFor(note.Hash) ?? note;
+            Interlocked.CompareExchange(ref s.NotRelayed, latest, note); // the run itself may have gone on to its next transaction
+        }
+
         /// <summary>
-        /// A run whose lock no peer had taken is completed once the chain holds the lock, and failed once the lock can no longer
+        /// A run whose lock no peer had taken is completed once a peer took it or the chain holds the lock, and failed once the lock can no longer
         /// come: it left this node's mempool unmined. Looked at when the run's status is asked.
         /// </summary>
         private static void SettleLock(S3CAutoBridgeState s)
         {
             if (s.Status != S3CAutoBridgeStatus.LockWaiting) return;
-            if (VBTCBridgeLockState.GetByLockId(s.LockId!) is { } onChain && VBTCService.IsOwnersLock(onChain, s.RequesterAddress))
+            if (s.NotRelayed == null || VBTCBridgeLockState.GetByLockId(s.LockId!) is { } onChain && VBTCService.IsOwnersLock(onChain, s.RequesterAddress))
             {
                 s.NotRelayed = null;
                 Set(s, S3CAutoBridgeStatus.Completed);

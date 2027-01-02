@@ -127,6 +127,7 @@ namespace VerifiedXCore.Utilities
                 answer = new JsonObject { ["Success"] = false, ["Message"] = text };
             }
             AddFields(answer, hit);
+            MarkParts(answer, notRelayed);
             return (answer.ToJsonString(Written), hit);
         }
 
@@ -139,6 +140,7 @@ namespace VerifiedXCore.Utilities
             if (Pick(answer.ToJsonString(Written), notRelayed) is not { } hit)
                 return null;
             AddFields(answer, hit);
+            MarkParts(answer, notRelayed);
             return (answer, hit);
         }
 
@@ -153,6 +155,15 @@ namespace VerifiedXCore.Utilities
         /// <summary>What a plain text says of the transaction <paramref name="hash"/>, which was made: <paramref name="sent"/>, or the
         /// warning while no peer has taken it. For the answers that have no fields, and the console.</summary>
         public static string Or(string hash, string sent) => TransactionData.NotRelayedNoteFor(hash) is { } note ? Warning(note) : sent;
+
+        /// <summary>The parts of an answer about several sends (a withdrawal's share of each vault): each is marked for the transaction it names
+        /// itself, whatever became of the others.</summary>
+        private static void MarkParts(JsonObject answer, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed)
+        {
+            foreach (var part in answer.Select(x => x.Value).OfType<JsonArray>().SelectMany(x => x).OfType<JsonObject>().ToList())
+                if (notRelayed.FirstOrDefault(x => part.Any(f => f.Value is JsonValue v && v.TryGetValue<string>(out var said) && said == x.Hash)) is { } its)
+                    AddFields(part, its);
+        }
 
         private static void AddFields(JsonObject answer, TransactionData.NotRelayedNote hit)
         {
