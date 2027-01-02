@@ -140,6 +140,12 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain("\"GetPrivKey\"", body);
         }
 
+        private static async Task<string> Unlock(System.Net.Http.HttpClient client, string address, string password)
+        {
+            var body = new System.Net.Http.StringContent(Newtonsoft.Json.JsonConvert.SerializeObject(new { Address = address, Password = password }), System.Text.Encoding.UTF8, "application/json");
+            return await (await client.PostAsync("/rsapi/RSV1/UnlockReserveAccount", body)).Content.ReadAsStringAsync();
+        }
+
         // ── Audit PoC ──────────────────────────────────────────────────────────────────────
 
         [Fact]
@@ -158,7 +164,7 @@ namespace VerifiedXCore.Tests
                 AssertNoKeyMaterial(body, info.PrivateKey, stored);
             }
 
-            var unlock = await client.GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{info.Address}/0/{Uri.EscapeDataString(Pw)}");
+            var unlock = await Unlock(client, info.Address, Pw);
             Assert.Contains("\"Success\":true", unlock);
 
             foreach (var route in routes) // UNLOCKED
@@ -190,7 +196,7 @@ namespace VerifiedXCore.Tests
         {
             var info = Create();
             using var server = NewServer();
-            var body = await server.CreateClient().GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{info.Address}/0/{Uri.EscapeDataString(Pw)}");
+            var body = await Unlock(server.CreateClient(), info.Address, Pw);
 
             Assert.Contains("\"Success\":true", body);
             Assert.DoesNotContain("0 minutes", body); // the audit saw "unlocked for 0 minutes"
@@ -205,7 +211,7 @@ namespace VerifiedXCore.Tests
             using var server = NewServer();
             var client = server.CreateClient();
 
-            var wrong = await client.GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{info.Address}/0/not-the-password");
+            var wrong = await Unlock(client, info.Address, "not-the-password");
             Assert.Contains("\"Success\":false", wrong);
             Assert.Equal("0", Stored(info.Address).GetKey);
 
@@ -232,7 +238,7 @@ namespace VerifiedXCore.Tests
             var info = Create();
             Globals.ReserveAccountUnlockKeys[info.Address] = new ReserveAccountUnlockKey { Password = Secure(Pw), DeleteAfterTime = TimeUtil.GetTime() - 1 };
             using var server = NewServer();
-            var body = await server.CreateClient().GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{info.Address}/0/{Uri.EscapeDataString(Pw)}");
+            var body = await Unlock(server.CreateClient(), info.Address, Pw);
             Assert.Contains("\"AlreadyUnlocked\":false", body);
             Assert.True(ReserveAccount.TryGetActiveUnlock(info.Address, out _));
         }
@@ -248,7 +254,7 @@ namespace VerifiedXCore.Tests
             var locked = Account(await client.GetStringAsync($"/rsapi/RSV1/GetReserveAccountInfo/{info.Address}"));
             Assert.False(locked.Value<bool>("IsUnlocked"));
 
-            await client.GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{info.Address}/0/{Uri.EscapeDataString(Pw)}");
+            await Unlock(client, info.Address, Pw);
             var unlocked = Account(await client.GetStringAsync($"/rsapi/RSV1/GetReserveAccountInfo/{info.Address}"));
             Assert.True(unlocked.Value<bool>("IsUnlocked"));
             Assert.True(unlocked.Value<long>("UnlockExpiresAt") > TimeUtil.GetTime());
@@ -288,7 +294,7 @@ namespace VerifiedXCore.Tests
         {
             var (address, keyHex) = InsertLegacyReserve(Pw);
             using var server = NewServer();
-            var body = await server.CreateClient().GetStringAsync($"/rsapi/RSV1/UnlockReserveAccount/{address}/0/{Uri.EscapeDataString(Pw)}");
+            var body = await Unlock(server.CreateClient(), address, Pw);
             Assert.Contains("\"Success\":true", body);
             Assert.Equal(keyHex, ReserveAccount.GetReserveAccountSingle(address)!.GetKey);
             Assert.True(KeystoreCrypto.IsSealed(ReserveAccount.GetReserveAccountSingle(address)!.EncryptedDecryptKey));
@@ -340,7 +346,7 @@ namespace VerifiedXCore.Tests
             var keyHex = account.PrivateKey;
             AccountData.GetAccounts().Insert(account);
 
-            var result = await new V1Controller().GetEncryptWallet("wallet pw 14");
+            var result = await new V1Controller().GetEncryptWallet(new() { Password = "wallet pw 14" });
             Assert.Contains("Success", result);
 
             var keystores = Keystore.GetKeystore()!.FindAll().ToList();

@@ -25,7 +25,6 @@ namespace VerifiedXCore.Bitcoin.Controllers
     /// </summary>
     [ActionFilterController]
     [Route("vbtcapi/[controller]")]
-    [Route("vbtcapi/[controller]/{somePassword?}")]
     [ApiController]
     public class VBTCController : ControllerBase
     {

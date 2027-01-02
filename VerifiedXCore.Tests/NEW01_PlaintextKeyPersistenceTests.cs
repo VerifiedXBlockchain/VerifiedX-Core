@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
             var plaintext = account.PrivateKey;
             AccountData.GetAccounts().Insert(account);
 
-            await new V1Controller().GetEncryptWallet("correct horse 12"); // encrypt; password stays in memory
+            await new V1Controller().GetEncryptWallet(new() { Password = "correct horse 12" }); // encrypt; password stays in memory
 
             var stored = AccountData.GetAccounts().FindOne(x => x.Address == account.Address);
             stored.Balance = 7M;

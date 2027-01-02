@@ -197,7 +197,7 @@ namespace VerifiedXCore.Tests
             Fund(extra10);
             Fund(real0);
 
-            var output = await new VerifiedXCore.Controllers.V1Controller().GetRestoreHDWallet(typed, exactSpacing: true);
+            var output = await new VerifiedXCore.Controllers.V1Controller().GetRestoreHDWallet(new() { Mnemonic = typed, ExactSpacing = true });
 
             Assert.Contains("1 more address(es) restored from this phrase's real wallet", output);
             Assert.DoesNotContain("exact spacing", output);
@@ -243,7 +243,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task ApiRoute_TrailingSpace_RestoresThePhrasesOwnSeed()
         {
-            var output = await new VerifiedXCore.Controllers.V1Controller().GetRestoreHDWallet(Phrase + " ");
+            var output = await new VerifiedXCore.Controllers.V1Controller().GetRestoreHDWallet(new() { Mnemonic = Phrase + " " });
 
             Assert.Contains("Restored", output);
             Assert.Equal(PhraseSeed, HDWallet.HDWalletData.GetHDWallet()!.WalletSeed);

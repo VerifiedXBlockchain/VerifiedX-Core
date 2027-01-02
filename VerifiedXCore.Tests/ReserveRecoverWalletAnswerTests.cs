@@ -152,7 +152,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await Within(10, () => Globals.Nodes.Values.Any(n => n.IsConnected)), "the wallet did not connect to the peer");
         }
 
-        private async Task<JObject> Endpoint() => JObject.Parse(await new RSV1Controller().RecoverReserveAccountTx(_restoreCode, _address, Password));
+        private async Task<JObject> Endpoint() => JObject.Parse(await new RSV1Controller().RecoverReserveAccountTx(new() { RestoreCode = _restoreCode, Address = _address, Password = Password }));
 
         private Transaction ReserveSend()
         {
@@ -303,7 +303,7 @@ namespace VerifiedXCore.Tests
                 Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = 1M, TransactionType = TransactionType.TX,
                 ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
             });
-            async Task<JObject> CallBack() => JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+            async Task<JObject> CallBack() => JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(new() { Hash = payment, Password = Password }));
             string[] Recorded() => TransactionData.GetAll().Find(x => x.FromAddress == _address).Select(x => x.Hash).ToArray();
 
             var first = await CallBack();
@@ -336,7 +336,7 @@ namespace VerifiedXCore.Tests
                 Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture),
                 TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
             });
-            var answer = JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+            var answer = JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(new() { Hash = payment, Password = Password }));
             Assert.True(sent == (bool)answer["Success"]!, (string?)answer["Message"]);
             if (!sent) Assert.Contains("leaves its Reserve Account at least 0.01 VFX", (string)answer["Message"]!);
             Assert.Equal(sent ? 1 : 0, TransactionData.GetPool().Count(x => x.FromAddress == _address));
@@ -356,7 +356,7 @@ namespace VerifiedXCore.Tests
             Task<string> made;
             lock (MempoolEvictionUtility.AdmitLock)
             {
-                made = Task.Run(() => new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+                made = Task.Run(() => new RSV1Controller().CallBackReserveAccountTx(new() { Hash = payment, Password = Password }));
                 Thread.Sleep(4_000);                                            // it is rated and checked by then, and waits for the lock
                 TransactionData.GetPool().InsertSafe(new Transaction
                 {

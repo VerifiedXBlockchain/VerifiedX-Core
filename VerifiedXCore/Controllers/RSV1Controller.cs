@@ -16,7 +16,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("rsapi/[controller]")]
-    [Route("rsapi/[controller]/{somePassword?}")]
     [ApiController]
     public class RSV1Controller : ControllerBase
     {
@@ -90,13 +89,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Dumps out a specific reserve account locally stored.
         /// </summary>
-        /// <param name="scUID"></param>
-        /// <param name="address"></param>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("GetReserveAccountNFTAssets/{scUID}/{address}/{**password}")]
-        public async Task<string> GetReserveAccountNFTAssets(string scUID,string address, string password)
+        [HttpPost("GetReserveAccountNFTAssets")]
+        public async Task<string> GetReserveAccountNFTAssets([FromBody] ReserveNFTAssetsRequest request)
         {
+            var (scUID, address, password) = (request.SmartContractUID, request.Address, request.Password);
             var output = "Command not recognized."; // this will only display if command not recognized.
             var aqDB = AssetQueue.GetAssetQueue();
             if(aqDB == null)
@@ -216,33 +214,22 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// Dumps out all reserve accounts locally stored.
+        /// Shows the two private keys a restore code holds.
         /// </summary>
-        /// <param name="restoreCode"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("DecodeRestoreCode/{restoreCodeBase}")]
-        public async Task<string> DecodeRestoreCode(string restoreCodeBase)
+        [HttpPost("DecodeRestoreCode")]
+        [ThisMachineOnly]
+        public async Task<string> DecodeRestoreCode([FromBody] RestoreCodeRequest request)
         {
-            var output = "Command not recognized."; // this will only display if command not recognized.
+            string[] restoreCode;
+            try { restoreCode = request.RestoreCode.ToStringFromBase64().Split("//"); }
+            catch (FormatException) { restoreCode = Array.Empty<string>(); }
 
-            if(restoreCodeBase != null)
-            {
-                var restoreCode = restoreCodeBase.ToStringFromBase64().Split("//");
-                var rsrvKey = restoreCode[0];
-                var recoveryKey = restoreCode[1];
+            if (restoreCode.Length != 2)
+                return JsonConvert.SerializeObject(new { Success = false, Message = "Improper Restore Code" }, Formatting.Indented);
 
-                if (restoreCode.Length == 2)
-                {
-                    output = JsonConvert.SerializeObject(new { Success = true, Message = $"Restore Code Decoded", ReserveAccountPrivateKey = rsrvKey, RBXRecoveryAccountPrivateKey = recoveryKey }, Formatting.Indented);
-                }
-                else
-                {
-                    output = JsonConvert.SerializeObject(new { Success = false, Message = "Improper Restore Code" }, Formatting.Indented);
-                }
-            }
-            
-
-            return output;
+            return JsonConvert.SerializeObject(new { Success = true, Message = $"Restore Code Decoded", ReserveAccountPrivateKey = restoreCode[0], RBXRecoveryAccountPrivateKey = restoreCode[1] }, Formatting.Indented);
         }
 
         /// <summary>
@@ -408,12 +395,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Send a reserve transaction. Specify from, to, and amount
         /// </summary>
-        /// <param name="address"></param>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("PublishReserveAccount/{address}/{**password}")]
-        public async Task<string> PublishReserveAccount(string address, string password)
+        [HttpPost("PublishReserveAccount")]
+        public async Task<string> PublishReserveAccount([FromBody] ReserveAccountRequest request)
         {
+            var (address, password) = (request.Address, request.Password);
             var output = "";
             try
             {
@@ -446,12 +433,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Call Back a Reserve Account Transaction
         /// </summary>
-        /// <param name="hash"></param>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("CallBackReserveAccountTx/{hash}/{**password}")]
-        public async Task<string> CallBackReserveAccountTx(string hash, string password)
+        [HttpPost("CallBackReserveAccountTx")]
+        public async Task<string> CallBackReserveAccountTx([FromBody] CallBackReserveTxRequest request)
         {
+            var (hash, password) = (request.Hash, request.Password);
             var output = "";
             try
             {
@@ -486,15 +473,13 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Recover a Reserve Accounts entire chain worth (NFTs and VFX) to Recovery Account
         /// </summary>
-        /// <param name="recoveryPhrase"></param>
-        /// <param name="address"></param>
-        /// <param name="password"></param>
-        /// <param name="take">Optional: contract ids of the reserve's tokens to bring first when the recovery address is full, separated by commas</param>
-        /// <param name="leave">Optional: contract ids of the recovery address's tokens that may go onto the reserve in their place, separated by commas</param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("RecoverReserveAccountTx/{recoveryPhrase}/{address}/{**password}")]
-        public async Task<string> RecoverReserveAccountTx(string recoveryPhrase, string address, string password, [FromQuery] string? take = null, [FromQuery] string? leave = null)
+        [HttpPost("RecoverReserveAccountTx")]
+        [ThisMachineOnly]
+        public async Task<string> RecoverReserveAccountTx([FromBody] RecoverReserveAccountRequest request)
         {
+            var (recoveryPhrase, address, password, take, leave) = (request.RestoreCode, request.Address, request.Password, request.Take, request.Leave);
             var output = "";
             try
             {
@@ -593,6 +578,7 @@ namespace VerifiedXCore.Controllers
         /// </summary>
         /// <returns></returns>
         [HttpPost("RestoreReserveAddress")]
+        [ThisMachineOnly]
         public async Task<string> RestoreReserveAddress([FromBody] object jsonData)
         {
             var output = "[]";
@@ -649,13 +635,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Unlocks a reserve account.
         /// </summary>
-        /// <param name="address"></param>
-        /// <param name="unlockTime"></param>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("UnlockReserveAccount/{address}/{unlockTime}/{**password}")]
-        public async Task<string> UnlockReserveAccount(string address, int unlockTime, string password)
+        [HttpPost("UnlockReserveAccount")]
+        public async Task<string> UnlockReserveAccount([FromBody] UnlockReserveAccountRequest request)
         {
+            var (address, unlockTime, password) = (request.Address, request.UnlockTime, request.Password);
             // VX-14: an expired entry does not count as unlocked (it is removed here).
             if (ReserveAccount.TryGetActiveUnlock(address, out _))
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"Reserve Account is already unlocked", AlreadyUnlocked = true });

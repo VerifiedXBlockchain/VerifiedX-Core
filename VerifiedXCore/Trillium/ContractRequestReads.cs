@@ -275,13 +275,10 @@ namespace VerifiedXCore.Trillium
             if (Callers.TryGetValue(caller, out var c) && c is { Inside: 0, AtDoor: 0, Reading: 0, Waiting: 0 }) Callers.Remove(caller);
         }
 
-        /// <summary>What a proxy adds to a request it passes on: one on this machine may name this machine as its host too.</summary>
-        private static readonly string[] PassedOn = { "X-Forwarded-For", "Forwarded", "X-Real-IP" };
-
         /// <summary>Works on a request once there is room for it, its reads taking places; false when it was not worked on (<see cref="Busy"/>).</summary>
         private static async Task<bool> RunAsync(HttpContext context, Func<Task> work)
         {
-            var own = OperatorRoutes.NotFromThisMachine(context) == null && !PassedOn.Any(context.Request.Headers.ContainsKey);
+            var own = OperatorRoutes.IsFromThisMachine(context);
             var request = new Request
             {
                 Caller = own ? "own" : RemoteIp.Group(context.Connection.RemoteIpAddress) ?? "", Own = own, Route = context.GetEndpoint(), Aborted = context.RequestAborted,
