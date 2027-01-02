@@ -2188,7 +2188,7 @@ namespace VerifiedXCore.Controllers
 
             var result = await SmartContractService.CompleteSaleSmartContractTX(scUID, scStateTrei.OwnerAddress, purchaseAmount.Value, keySign);
 
-            return JsonConvert.SerializeObject(new { Success = result.Item1 == null ? false : true, Message = result.Item2 });
+            return JsonConvert.SerializeObject(new { Success = result.Item1 == null ? false : true, Message = result.Item2, Hash = result.Item1?.Hash });
         }
 
         /// <summary>

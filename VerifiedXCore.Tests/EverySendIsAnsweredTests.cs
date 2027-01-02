@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using VerifiedXCore.Data;
 using VerifiedXCore.P2P;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -32,7 +33,7 @@ namespace VerifiedXCore.Tests
         private static Code Read(MethodBase method)
         {
             var (letGo, ignored) = (new HashSet<MethodBase>(), new HashSet<MethodBase>());
-            MethodBase? handedOver = null, called = null, awaited = null;
+            MethodBase? handedOver = null, called = null, awaited = null, task = null;
             var (taskLeft, answerLeft) = (false, false);
             foreach (var (op, names) in ContractReadingRoutesTests.Instructions(method))
             {
@@ -49,8 +50,10 @@ namespace VerifiedXCore.Tests
                 else if (names.Name == "GetResult") answerLeft = true;
                 else if (names.Name != "ConfigureAwait")
                 {
+                    if (names.DeclaringType == typeof(SafeTask) && task != null) letGo.Add(ContractReadingRoutesTests.AsWritten(method, task) ?? (RunsIt(task) ? handedOver : null) ?? task);
                     called = names;
                     taskLeft = names is MethodInfo { ReturnType: { } returns } && typeof(Task).IsAssignableFrom(returns);
+                    if (taskLeft) task = names;
                 }
             }
             return new Code(ContractReadingRoutesTests.Calls(method).ToHashSet(), letGo, ignored);
@@ -238,6 +241,7 @@ namespace VerifiedXCore.Tests
         private static Task<string?> Sent() => Task.FromResult<string?>(null);
         private static async Task<string> StartsItAndAnswers() { _ = Task.Run(() => Sent()); await Task.Yield(); return "started"; }
         private static async Task<string> LetsItGo() { _ = Sent(); await Task.Yield(); return "sent"; }
+        private static async Task<string> HandsItToTheRunner(string why) { SafeTask.Forget(Sent(), $"{why.Trim()}"); await Task.Yield(); return "sent"; }
         private static async Task<string> DropsWhatItSays() { await Sent(); return "sent"; }
         private static async Task<string> DropsItWithoutTheContext() { await Sent().ConfigureAwait(false); return "sent"; }
         private static async Task<string> SaysIt() => await Sent() ?? "sent";
@@ -251,6 +255,7 @@ namespace VerifiedXCore.Tests
             var started = Assert.Single(Of(nameof(StartsItAndAnswers)).LetGo);
             Assert.Contains(sent, ContractReadingRoutesTests.Calls(started));
             Assert.Equal(sent, Assert.Single(Of(nameof(LetsItGo)).LetGo));
+            Assert.Equal(sent, Assert.Single(Of(nameof(HandsItToTheRunner)).LetGo));
             Assert.Equal(sent, Assert.Single(Of(nameof(DropsWhatItSays)).Ignored));
             Assert.Equal(sent, Assert.Single(Of(nameof(DropsItWithoutTheContext)).Ignored));
             var says = Of(nameof(SaysIt));

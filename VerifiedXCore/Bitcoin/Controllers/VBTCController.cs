@@ -564,17 +564,15 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (string.IsNullOrWhiteSpace(address))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Address is required" });
+                var validating = AccountData.GetSingleAccount(address.Trim())?.IsValidating == true; // the exit switches it off
                 var (ok, message) = await VerifiedXCore.Services.ValidatorService.SendValidatorExit(address.Trim());
-                var stopped = false;
-                if (ok && AccountData.GetSingleAccount(address.Trim())?.IsValidating == true)
-                {
+                var stopped = ok && validating;
+                if (stopped)
                     await VerifiedXCore.Services.ValidatorService.DoMasterNodeStop();
-                    stopped = true;
-                }
                 return JsonConvert.SerializeObject(new
                 {
                     Success = ok,
-                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.WaitForAnExitNowWords} after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
+                    Message = ok ? $"Exit transaction sent. {(stopped ? "This node has stopped validating. " : "")}The stake unlocks {VerifiedXCore.Services.ValidatorBond.WaitForAnExitNowWords} after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
                     ExitTxHash = ok ? message : null,
                     Bond = VerifiedXCore.Services.ValidatorBond.Describe(address.Trim()),
                 });

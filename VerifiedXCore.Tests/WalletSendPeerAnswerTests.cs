@@ -768,6 +768,7 @@ namespace VerifiedXCore.Tests
             Assert.Contains("function relayNote(d)", page);
             foreach (var message in new[] { "br-msg", "s-msg", "wd-msg", "vbtc-tx-msg", "sh-msg", "ush-msg", "ptx-msg", "shvbtc-msg", "ushvbtc-msg", "ptxvbtc-msg" })
                 Assert.Contains($"if(d.relayed===false){{showMsg('{message}',relayNote(d),'err');btn.disabled=true;", page);
+            Assert.Contains("if(d.relayed===false){showMsg('wdc-msg',msg+' | '+relayNote(d),'err');btn.disabled=true;", page);
             Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(page, @"alert\(d\.success&&d\.relayed===false\?relayNote\(d\)").Count);
         }
 

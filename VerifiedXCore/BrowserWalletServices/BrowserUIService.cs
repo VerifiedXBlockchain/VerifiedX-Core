@@ -1571,7 +1571,7 @@ window.openWDC=function(scUID,amt,dest){
   el('wdc-amount-disp').value=amt?amt.toFixed(8)+' BTC':'Unknown';
   el('wdc-dest-disp').value=dest||'Unknown';
   el('wdc-hash').value='';
-  hideMsg('wdc-msg');
+  hideMsg('wdc-msg');sendReady('wdc-btn','Complete Withdrawal');
   showMsg('wdc-msg','Fetching withdrawal status...','ok');
   fetch('/wallet/api/vbtc/withdraw/status/'+encodeURIComponent(scUID))
     .then(function(r){return r.json();}).then(function(d){
@@ -1603,6 +1603,7 @@ window.doWDComplete=function(){
     if(d.success){
       var msg=d.attested?(d.message||'This withdrawal is paid by the vault signers.'):'Withdrawal completed! BTC TX: '+(d.btcTxHash||'pending');
       if(d.vfxTxHash)msg+=' | VFX TX: '+d.vfxTxHash;
+      if(d.relayed===false){showMsg('wdc-msg',msg+' | '+relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('wdc-msg',msg,'ok');
       setTimeout(function(){closeWDC();tabLoaded.vbtc=false;loadVBTC();},4000);
     }else{

@@ -248,12 +248,11 @@ namespace VerifiedXCore.Services
                 var mempool = TransactionData.GetPool();
                 if (mempool == null || mempool.Count() == 0) return;
 
-                // An exit waiting from before the restart is kept, not cleaned: the operator asked for it, and its send may have
-                // waited for its peers' answers when the node stopped. The node does not announce the validator again while it
-                // waits (Globals.ValidatorExitSent), as it would not have before the restart.
-                // Started again by its operator it is quiet only until then (KeepsQuietAfterExit).
-                if (ExitWaits(Globals.ValidatorAddress))
-                    Globals.ValidatorExitSent = true;
+                // An exit waiting from before the restart is kept, not cleaned: the operator asked for it. Sending it switched
+                // validating off, so a node that starts with it on was started again since: it is quiet only while the exit waits
+                // (KeepsQuietAfterExit). One sent in this run, before the chain was synced, is not touched.
+                if (!Globals.ValidatorExitSent && ExitWaits(Globals.ValidatorAddress))
+                    ValidatingAgain();
                 var staleTxTypes = new[]
                 {
                     TransactionType.VBTC_V2_VALIDATOR_REGISTER,
@@ -1223,6 +1222,13 @@ namespace VerifiedXCore.Services
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
                 if (address == Globals.ValidatorAddress) (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (true, false);
+                // Off from here, not only once the peers were waited for: a node that starts with validating on, beside an exit that
+                // still waits, was then started again by its operator (CleanStaleValidatorTxsFromMempool).
+                if (AccountData.GetSingleAccount(address) is { IsValidating: true } validating)
+                {
+                    validating.IsValidating = false;
+                    AccountData.GetAccounts().UpdateSafe(validating);
+                }
                 // A pooled exit is answered as sent whatever the peers answer (TransactionData.RelayOwn): the node stops, as
                 // it did before (ExitValidator); the API marks the answer when no peer took it yet.
                 await TransactionData.RelayOwn(exitTx, pooled: true);
