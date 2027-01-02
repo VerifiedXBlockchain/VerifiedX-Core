@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
         private readonly ElectrumServerPool.NamedTip? _priorTip = ElectrumServerPool.LastTip;
         private readonly BtcReportService.OwnLook? _priorLook = BtcReportService.LastLook;
         private readonly Func<string, long, Task<VaultAddressLookups.Heard?>> _priorAsk = VaultAddressLookups.Ask;
-        private readonly TimeSpan _priorPace = VaultAddressLookups.Pace;
+        private readonly TimeSpan _priorPace = VaultAddressLookups.Pace, _priorAgain = VaultAddressLookups.AskAgainAfter;
         private readonly int _priorMost = VaultAddressLookups.MostAddresses;
         private readonly bool _priorSynced = Globals.IsChainSynced, _priorResyncing = Globals.IsResyncing;
         private readonly string? _priorValidator = Globals.ValidatorAddress;
@@ -93,7 +93,7 @@ namespace VerifiedXCore.Tests
         public void Dispose()
         {
             (ElectrumServerPool.LastTip, BtcReportService.LastLook, VaultAddressLookups.Ask, VaultAddressLookups.MostAddresses) = (_priorTip, _priorLook, _priorAsk, _priorMost);
-            (Globals.IsChainSynced, Globals.IsResyncing, Globals.ValidatorAddress, VaultAddressLookups.Pace) = (_priorSynced, _priorResyncing, _priorValidator, _priorPace);
+            (Globals.IsChainSynced, Globals.IsResyncing, Globals.ValidatorAddress, VaultAddressLookups.Pace, VaultAddressLookups.AskAgainAfter) = (_priorSynced, _priorResyncing, _priorValidator, _priorPace, _priorAgain);
             VaultAddressLookups.ForgetForTests();
         }
     }
@@ -487,6 +487,57 @@ namespace VerifiedXCore.Tests
             VaultAddressLookups.ForgetForTests();
             _heard.HasThrough = Through + 99;
             SaysNothing(await Vault(vault.Uid));
+        }
+
+        /// <summary>
+        /// A list that goes as far as a report can be late for tells what waits there, also when the servers give no newer one: what is in those blocks does not change. Once
+        /// a report can be late for a block after them it tells no more.
+        /// </summary>
+        [Fact]
+        public async Task AListThatGoesFarEnough_Holds_WhenTheServersGiveNoNewerOne()
+        {
+            var vault = await FundedVault();
+            VaultAddressLookups.AskAgainAfter = TimeSpan.Zero;
+            var listedTo = Through + 100;
+            _heard.Tip(listedTo);
+            SaysNothing(await Vault(vault.Uid));
+            await HeardOfBitcoin.Idle();
+            var asked = _heard.Asked.Count;
+            _heard.Answers = false;
+            SaysNothing(await Vault(vault.Uid));
+            Assert.Equal(asked + 1, _heard.Asked.Count); // asked again, without an answer
+            _heard.Tip(listedTo + BtcReportDelay.LateBlocks);
+            SaysNothing(await Vault(vault.Uid));
+            _heard.Tip(listedTo + BtcReportDelay.LateBlocks + 1);
+            CannotTell(await Vault(vault.Uid), "No Bitcoin server that has the latest blocks", "this vault's Bitcoin transactions");
+        }
+
+        /// <summary>A list made above a report lacks what that report covered. When Bitcoin reorganises and the report is taken back, the list is made again at once.</summary>
+        [Fact]
+        public async Task WhenAReportIsTakenBack_TheListIsMadeAgain()
+        {
+            var vault = await FundedVault();
+            _btc.MineEmpty(4);
+            var deposit = Pay(vault.Script, 250_000);
+            var at = _btc.Mine(deposit);
+            _heard.Lists(vault.Address, deposit.GetHash().ToString(), at);
+            await Report(at);
+            _heard.Tip(at + 60);
+            SaysNothing(await Vault(vault.Uid));
+
+            var heavier = _btc.ForkAfter(at - 1);
+            heavier.MineEmpty(1);
+            var again = heavier.Mine(deposit);
+            heavier.MineEmpty(BtcAttestRules.Depth);
+            await Mine(Signed(BtcBlockScanner.BuildRewind(at - 1, heavier.HeaderHexes(at, heavier.Tip), 0)));
+            Assert.Equal(at - 1, Through);
+            _heard.Lists(vault.Address, deposit.GetHash().ToString(), again);
+
+            Assert.Equal(BtcReportDelay.Checking, (string)JObject.Parse(await _api.GetVaultBitcoin(vault.Uid))["BitcoinReporting"]!["Status"]!);
+            await HeardOfBitcoin.Idle();
+            var said = await Vault(vault.Uid);
+            Assert.Equal((BtcReportDelay.Delayed, again), ((string)said["Status"]!, (long)said["LateSinceBitcoinHeight"]!));
+            Assert.Equal(deposit.GetHash().ToString(), (string)Assert.Single((JArray)said["WaitingTransactions"]!)["BitcoinTxid"]!);
         }
 
         /// <summary>A transaction that gave the vault no coin and is no payment the chain has fixed is not called a deposit: it can be Bitcoin leaving the vault.</summary>

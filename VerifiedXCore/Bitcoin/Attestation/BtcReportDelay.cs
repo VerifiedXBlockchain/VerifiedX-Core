@@ -246,6 +246,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var listed = VaultAddressLookups.Of(address, through, out var unanswered);
                     if (listed != null) found.AddRange(listed.Transactions.Where(t => t.Height > through).Select(t => (vault, t.Height, t.Txid, t.Paid)));
+                    // It goes as far as a report can be late for, and what is in those blocks does not change: it tells that, also when the servers have given no newer one.
                     if (listed?.Through >= lateThrough) continue;
                     if (unanswered || listed != null && RunningTime.UtcNow - listed.AtUtc < VaultAddressLookups.AskAgainAfter) failed = true; // (the latter: of a server that is behind)
                     else asking = true;

@@ -12,10 +12,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     internal static class VaultAddressLookups
     {
         /// <summary>
-        /// An address's transactions in blocks above the last reported one and through block <paramref name="Through"/>, the last that could be reported when a server was
-        /// asked (<paramref name="AtUtc"/>, <see cref="RunningTime"/>), the earliest first. Paid: it gave the address a coin that is still there.
+        /// An address's transactions in blocks above <paramref name="Above"/>, the last reported one, and through block <paramref name="Through"/>, the last that could be
+        /// reported, when a server was asked (<paramref name="AtUtc"/>, <see cref="RunningTime"/>), the earliest first. Paid: it gave the address a coin that is still there.
         /// </summary>
-        internal sealed record Listed(DateTime AtUtc, long Through, IReadOnlyList<(int Height, string Txid, bool Paid)> Transactions);
+        internal sealed record Listed(DateTime AtUtc, long Above, long Through, IReadOnlyList<(int Height, string Txid, bool Paid)> Transactions);
         /// <summary>A server's answer: its last block, the block of each transaction of the address, and those that gave it a coin still there (null: not asked, or not told).</summary>
         internal sealed record Heard(long Tip, IReadOnlyDictionary<string, int> Heights, IReadOnlySet<string>? Paid);
 
@@ -30,7 +30,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>About a Bitcoin block: what counts is far older (<see cref="BtcReportDelay.LateBlocks"/>).</summary>
-        internal static readonly TimeSpan AskAgainAfter = TimeSpan.FromMinutes(10);
+        internal static TimeSpan AskAgainAfter = TimeSpan.FromMinutes(10); // (tests lower it)
         private static readonly TimeSpan TryAgainAfter = TimeSpan.FromMinutes(2);
         /// <summary>From one look-up to the next: whoever asks for many addresses in turn does not have the node ask its servers without end. (Tests lower it.)</summary>
         internal static TimeSpan Pace = TimeSpan.FromSeconds(1);
@@ -68,6 +68,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 entry.UsedUtc = now;
                 entry.Above = above;
+                // The reports went back (a Bitcoin reorganisation took some of them away): the list lacks what they covered, so it is made again now.
+                if (above < entry.Last?.Above) (entry.Last, entry.Failed, entry.NextUtc) = (null, false, default);
                 if (!entry.Queued && now >= entry.NextUtc)
                 {
                     entry.Queued = true;
@@ -130,7 +132,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _nextAsk = asked + Pace;
                 try { heard = await Ask(address, above).ConfigureAwait(false); }
                 catch (Exception ex) { ErrorLogUtility.LogError($"The Bitcoin transactions of {address} could not be looked up: {ex.Message}", "VaultAddressLookups.AskAll()"); }
-                Keep(address, asked, heard);
+                Keep(address, asked, above, heard);
             }
         }
 
@@ -149,7 +151,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return new Heard(tip.Height, history.Heights, paid);
         }
 
-        private static void Keep(string address, DateTime askedUtc, Heard? history)
+        private static void Keep(string address, DateTime askedUtc, long above, Heard? history)
         {
             lock (_kept)
             {
@@ -159,7 +161,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 entry.NextUtc = RunningTime.UtcNow + (history == null ? TryAgainAfter : AskAgainAfter);
                 if (history == null) return;
                 var through = history.Tip - BtcAttestRules.Depth;
-                entry.Last = new Listed(askedUtc, through, history.Heights.Where(t => t.Value > entry.Above && t.Value <= through)
+                entry.Last = new Listed(askedUtc, above, through, history.Heights.Where(t => t.Value > above && t.Value <= through)
                     .OrderBy(t => t.Value).ThenBy(t => t.Key, StringComparer.Ordinal).Take(MostOfAnAddress)
                     .Select(t => (t.Value, t.Key, history.Paid?.Contains(t.Key) == true)).ToArray());
             }
