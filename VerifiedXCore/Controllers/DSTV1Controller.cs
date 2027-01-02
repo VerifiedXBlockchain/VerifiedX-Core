@@ -20,7 +20,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("dstapi/[controller]")]
-    [Route("dstapi/[controller]/{somePassword?}")]
     [ApiController]
     public class DSTV1Controller : ControllerBase
     {

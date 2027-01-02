@@ -15,7 +15,7 @@ Quick reference for shielded VFX / vBTC flows exposed by the node. Identities ar
 | GET | `GetShieldedPoolState?asset=` | Pool row for `VFX` or `VBTC:…` |
 | POST | `GenerateShieldedAddress` | Derive `zfx_` from seed |
 | POST | `ScanShielded` | Trial-decrypt notes in `[FromHeight, ToHeight]`; response includes `BlocksScanned`, `TransactionsScanned` |
-| POST | `ExportViewingKey` / `ImportViewingKey` | View-only wallet |
+| POST | `ExportViewingKey` / `ImportViewingKey` | View-only wallet. The import answers on the node's own machine only, like `GenerateShieldedAddress` |
 
 ### Raw flows (keys held by the caller: web wallet and integrators)
 

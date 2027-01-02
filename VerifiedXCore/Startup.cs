@@ -112,7 +112,7 @@ namespace VerifiedXCore
                 var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
                 var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
                 c.IncludeXmlComments(xmlPath);
-                if(Globals.APIToken?.Length > 0)
+                if(Globals.APIToken?.Length > 0 || Globals.AlwaysRequireAPIPassword)
                     c.OperationFilter<SwaggerHeaderFilter>();
             });
 
@@ -176,6 +176,9 @@ namespace VerifiedXCore
                 //app.UseHttpsRedirection();
 
             app.UseRouting();
+
+            // Before the gates below: whoever still sends a secret in the address is told where it goes now.
+            app.UseMovedAddresses();
 
             // An action marked [OperatorRoute] answers the operator at the machine only, before its body is read.
             OperatorRoutes.UseOperatorRoutes(app);

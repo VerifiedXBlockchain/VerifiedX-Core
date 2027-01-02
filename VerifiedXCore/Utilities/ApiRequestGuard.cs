@@ -57,7 +57,7 @@ namespace VerifiedXCore.Utilities
                 return null;
             var hasToken = Globals.APIToken != null && Globals.APIToken.Length > 0;
             // VX-03 (follow-up): an APIPassword is a per-caller credential only with AlwaysRequireAPIPassword. Without it,
-            // UnlockWallet/{password} opens a GLOBAL window (Globals.APIUnlockTime) in which every caller on the network
+            // UnlockWallet opens a GLOBAL window (Globals.APIUnlockTime) in which every caller on the network
             // gets the full API, including sends and key export.
             var hasPerRequestPassword = !string.IsNullOrEmpty(Globals.APIPassword) && Globals.AlwaysRequireAPIPassword;
             if (hasToken || hasPerRequestPassword)
@@ -106,13 +106,12 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// True only when routing selected V1Controller.UnlockWallet for a GET: the one action that may run while the
-        /// API-password window is closed. It is decided on the resolved endpoint, not the path, because V1 also routes
-        /// api/V1/{somePassword}/{action}, so paths that start "api/V1/UnlockWallet/" also reach other V1 actions.
+        /// True only when routing selected V1Controller.UnlockWallet for a POST: the one action that may run while the
+        /// API-password window is closed. It is decided on the resolved endpoint, not the path.
         /// </summary>
         public static bool IsUnlockWalletEndpoint(string method, Endpoint? endpoint)
         {
-            if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!HttpMethods.IsPost(method)) return false;
             var action = endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>();
             return action != null &&
                 action.ControllerTypeInfo.AsType() == typeof(V1Controller) &&

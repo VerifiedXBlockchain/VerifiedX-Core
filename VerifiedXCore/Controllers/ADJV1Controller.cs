@@ -9,7 +9,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("adjapi/[controller]")]
-    [Route("adjapi/[controller]/{somePassword?}")]
     [ApiController]
     public class ADJV1Controller : ControllerBase
     {

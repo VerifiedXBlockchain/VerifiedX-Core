@@ -13,7 +13,6 @@ namespace VerifiedXCore.Controllers
     /// <summary>VFX shielded pool operations (Phase 7). Uses local <see cref="Account"/> + <c>DB_Privacy</c>; identities are VFX addresses, not numeric user ids.</summary>
     [ActionFilterController]
     [Route("privacyapi/[controller]")]
-    [Route("privacyapi/[controller]/{somePassword?}")]
     [ApiController]
     public class PrivacyV1Controller : ControllerBase
     {
@@ -433,6 +432,7 @@ namespace VerifiedXCore.Controllers
 
         /// <summary>Derive a <c>zfx_</c> address from HD seed (local HD wallet or explicit hex).</summary>
         [HttpPost("GenerateShieldedAddress")]
+        [ThisMachineOnly]
         public Task<string> GenerateShieldedAddress([FromBody] GenerateShieldedAddressRequest req)
         {
             try
@@ -691,8 +691,10 @@ namespace VerifiedXCore.Controllers
             }
         }
 
-        /// <summary>Import view-only wallet from viewing key + zfx address.</summary>
+        /// <summary>Import view-only wallet from viewing key + zfx address. The key can spend (<see cref="ExportViewingKey"/>), so this
+        /// answers on the node's own machine only, like every import of a key.</summary>
         [HttpPost("ImportViewingKey")]
+        [ThisMachineOnly]
         public Task<string> ImportViewingKey([FromBody] ImportViewingKeyRequest req)
         {
             try

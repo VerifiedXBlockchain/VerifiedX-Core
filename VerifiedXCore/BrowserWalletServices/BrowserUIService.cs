@@ -33,6 +33,7 @@ namespace VerifiedXCore.BrowserWalletServices
             BuildShieldVbtcModal() +
             BuildUnshieldVbtcModal() +
             BuildPrivateTransferVbtcModal() +
+            BuildUnlockModal() +
             BuildScript() +
             BuildFooter();
 
@@ -855,6 +856,28 @@ code,.mono{font-family:'SF Mono','Fira Code',Consolas,monospace;font-size:12px}
   </div>
 </div>";
 
+        // ── Unlock API Modal ─────────────────────────────────────────────────
+        private static string BuildUnlockModal() => @"
+<!-- Unlock API Modal: last, so it lies over the one whose request was refused -->
+<div class='overlay' id='unlock-overlay'>
+  <div class='modal'>
+    <div class='modal-hdr'>
+      <div class='modal-ttl'>&#128274; Unlock the API</div>
+      <button class='modal-close' onclick='closeUnlock()'>&#215;</button>
+    </div>
+    <div class='muted' style='font-size:13px;margin-bottom:12px'>This node refused the page. If it has an API password, enter it here. If it asks for an API token, or for the API password with every request, this page can&#39;t be used with it. Otherwise its API is not enabled: start the node with <code>enableapi</code>.</div>
+    <div class='form-grp'>
+      <label>API Password (APIPassword in the node's config file)</label>
+      <input class='form-inp' id='unlock-pwd' type='password' autocomplete='off' placeholder='Enter password...'>
+    </div>
+    <div class='msg' id='unlock-msg'></div>
+    <div class='modal-foot'>
+      <button class='btn-sec' onclick='closeUnlock()'>Cancel</button>
+      <button class='btn-prim' id='unlock-btn' onclick='doUnlock()'>Unlock</button>
+    </div>
+  </div>
+</div>";
+
         // ── JavaScript ───────────────────────────────────────────────────────
         private static string BuildScript() => @"
 <script>
@@ -875,7 +898,7 @@ function setNB(){
 
 /* ---- Accounts ---- */
 function loadAccounts(){
-  fetch('/wallet/api/accounts').then(function(r){return r.json();}).then(function(data){
+  fetch('/wallet/api/accounts').then(function(r){if(r.status===403)openUnlock();return r.json();}).then(function(data){
     accounts=data;
     var sel=el('addr-sel');
     sel.innerHTML='';
@@ -909,6 +932,33 @@ window.refreshAll=function(){
   tabLoaded={};
   loadAccounts();
   loadBTC();
+};
+
+/* ---- Unlock the API ---- */
+window.openUnlock=function(){
+  el('unlock-pwd').value='';
+  hideMsg('unlock-msg');
+  el('unlock-overlay').classList.add('on');
+};
+window.closeUnlock=function(){el('unlock-pwd').value='';el('unlock-overlay').classList.remove('on');};
+
+window.doUnlock=function(){
+  var pwd=el('unlock-pwd').value;
+  if(!pwd){showMsg('unlock-msg','Enter the API password.','err');return;}
+  var btn=el('unlock-btn');
+  btn.disabled=true;
+  fetch('/api/V1/UnlockWallet',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Password:pwd})})
+    .then(function(r){
+      if(r.status===403)throw new Error('The node refused this too: its API is not enabled, or it asks for an API token or password with every request, which this page cannot send.');
+      return r.json();
+    })
+    .then(function(d){
+      btn.disabled=false;
+      d=d[0]||{};
+      if(d.Result==='Success'){closeUnlock();refreshAll();}
+      else showMsg('unlock-msg',d.Message||'The API was not unlocked.','err');
+    })
+    .catch(function(e){btn.disabled=false;showMsg('unlock-msg',e.message||'Request failed.','err');});
 };
 
 /* ---- Tab switching ---- */
@@ -1413,7 +1463,7 @@ window.doTransferNFT=function(){
   btn.disabled=true;btn.textContent='Transferring...';
   fetch('/scapi/smartcontracts/TransferNFT/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(to))
     .then(function(r){
-      if(r.status===403)throw new Error('API must be enabled and unlocked to transfer NFTs. Use /api/v1/UnlockWallet/{password} first.');
+      if(r.status===403){openUnlock();throw new Error('Nothing was sent: the node refused the request. If its API is locked, unlock it and try again.');}
       return r.text();
     })
     .then(function(t){
@@ -1457,7 +1507,7 @@ window.doTransferToken=function(){
   btn.disabled=true;btn.textContent='Sending...';
   fetch('/tkapi/TKV2/TransferToken/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt)+(fee?'?fee='+encodeURIComponent(fee):''))
     .then(function(r){
-      if(r.status===403)throw new Error('API must be enabled and unlocked. Use /api/v1/UnlockWallet/{password} first.');
+      if(r.status===403){openUnlock();throw new Error('Nothing was sent: the node refused the request. If its API is locked, unlock it and try again.');}
       return r.text();
     })
     .then(function(t){
@@ -1624,7 +1674,7 @@ window.doSendBTC=function(){
   btn.disabled=true;btn.textContent='Sending...';
   fetch('/btcapi/BTCV2/SendTransaction/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt)+'/'+encodeURIComponent(fee))
     .then(function(r){
-      if(r.status===403)throw new Error('API must be enabled. Use /api/v1/UnlockWallet/{password} first.');
+      if(r.status===403){openUnlock();throw new Error('Nothing was sent: the node refused the request. If its API is locked, unlock it and try again.');}
       return r.json();
     })
     .then(function(d){

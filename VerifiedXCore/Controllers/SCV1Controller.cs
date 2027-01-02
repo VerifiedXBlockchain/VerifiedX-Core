@@ -20,7 +20,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("scapi/[controller]")]
-    [Route("scapi/[controller]/{somePassword?}")]
     [ApiController]
     public class SCV1Controller : ControllerBase
     {
@@ -1358,12 +1357,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Creates ownership script RSRV compatible
         /// </summary>
-        /// <param name="scUID"></param>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("ProveOwnership/{scUID}/{password?}")]
-        public async Task<string> ProveOwnership(string scUID, string? password = null)
+        [HttpPost("ProveOwnership")]
+        public async Task<string> ProveOwnership([FromBody] ProveOwnershipRequest request)
         {
+            var (scUID, password) = (request.SmartContractUID, request.Password);
             var output = "";
 
             var scState = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -1382,6 +1381,8 @@ namespace VerifiedXCore.Controllers
                 bool sigGood = false;
                 var completedOwnershipScript = "";
                 var privateKey = ReserveAccount.GetPrivateKey(localReserve, password, true);
+                if (privateKey == null) // no signature verifies without it, and the loop below goes on until one does
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"Password is not correct for the Reserve Account {localReserve.Address}." });
 
                 while (!sigGood)
                 {

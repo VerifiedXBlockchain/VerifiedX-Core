@@ -17,7 +17,17 @@ namespace VerifiedXCore.Controllers
         /// </summary>
         public static readonly HashSet<string> FilterExemptControllers = new(StringComparer.Ordinal) { "Explorer" };
 
+        /// <summary>The request header that carries the API password when AlwaysRequireAPIPassword is set.</summary>
+        public const string ApiPasswordHeader = "apipassword";
+
         public const string LockedWalletMessage = "You must type in your encryption password first!";
+
+        private static bool IsApiPassword(string sent)
+        {
+            if (sent.Length == 0) return false;
+            var held = Globals.APIPassword.ToDecrypt(sent);
+            return held == sent && held != "Fail";
+        }
 
         public override void OnActionExecuting(ActionExecutingContext filterContext)
         {
@@ -35,24 +45,10 @@ namespace VerifiedXCore.Controllers
             {
                 if (Globals.AlwaysRequireAPIPassword == true)
                 {
-                    var somepass = filterContext.RouteData.Values.ContainsKey("somePassword");
-                    if (somepass)
-                    {
-                        var pass = filterContext.RouteData.Values["somePassword"].ToString();
-                        var passCheck = Globals.APIPassword.ToDecrypt(pass);
-                        if (passCheck == pass && passCheck != "Fail")
-                        {
-                            //Allow command to process
-                        }
-                        else
-                        {
-                            filterContext.Result = new StatusCodeResult(403);
-                        }
-                    }
-                    else
-                    {
+                    // As it is, or percent-encoded: a header cannot carry every character a password may have.
+                    var sent = filterContext.HttpContext.Request.Headers[ApiPasswordHeader].ToString();
+                    if (!IsApiPassword(sent) && !IsApiPassword(Uri.UnescapeDataString(sent)))
                         filterContext.Result = new StatusCodeResult(403);
-                    }
                 }
 
                 if(Globals.APIToken != null)
