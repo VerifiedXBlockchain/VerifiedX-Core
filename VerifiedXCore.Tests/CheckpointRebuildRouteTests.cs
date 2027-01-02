@@ -112,6 +112,8 @@ namespace VerifiedXCore.Tests
         {
             foreach (var row in _more)
                 StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = row.Key, Balance = row.Balance, LockedBalance = row.LockedBalance, Nonce = row.Nonce, RecoveryAccount = row.RecoveryAccount });
+            foreach (var row in _moreContracts)
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = row.SmartContractUID, ContractData = row.ContractData, MinterAddress = row.MinterAddress, OwnerAddress = row.OwnerAddress });
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Owned, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = _reserve.Address, OwnerAddress = _reserve.Address });
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
@@ -748,10 +750,12 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task StartupRestore_TakesTheSameStateWithOrWithoutALongApply(bool longApply)
+        [InlineData("")]
+        [InlineData("before the start's check")]
+        [InlineData("before the restore")]
+        public async Task StartupRestore_TakesTheSameStateWithOrWithoutALongApply(string applying)
         {
+            var longApply = applying != "";
             await StartTheChain();
             await BlocksThrough(DueAt - 1);
             StateSnapshotService.InvalidateAbove(-1);
@@ -767,8 +771,8 @@ namespace VerifiedXCore.Tests
 
             var before = Globals.IsResyncing;
             using var release = new System.Threading.ManualResetEventSlim();
-            var applying = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var replays = 0;
+            var applies = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var (replays, began) = (0, 0);
             Task? validation = null;
             Task? startup = null;
             try
@@ -777,21 +781,41 @@ namespace VerifiedXCore.Tests
                 StateData.ApplyStepForTests = height =>
                 {
                     if (height != DueAt) return;
-                    if (longApply && applying.TrySetResult(true))
+                    if (longApply && !applies.Task.IsCompleted)
                     {
+                        Globals.IsResyncing = true; // skip peer downloads
+                        applies.SetResult(true);
                         if (!release.Wait(TimeSpan.FromSeconds(90))) throw new TimeoutException("Block was never released.");
                     }
                     else replays++;
                 };
-                if (longApply)
+                if (applying == "before the start's check")
                 {
                     validation = Task.Run(() => Take(block));
-                    await applying.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    await applies.Task.WaitAsync(TimeSpan.FromSeconds(15));
                 }
-                Globals.IsResyncing = true; // skip peer downloads
-                startup = StartupService.DownloadBlocksOnStart();
-                if (longApply)
+                else if (longApply)
                 {
+                    // The start has checked what is stored and asks what the state is marked as: the block begins there.
+                    WatchedStore.Around(DbContext.DB_AccountStateTrei, (method, collection) =>
+                    {
+                        if (method != "Query" || collection != "state_trei_status" || System.Threading.Interlocked.Exchange(ref began, 1) != 0) return;
+                        validation = Task.Run(() => Take(block));
+                        applies.Task.Wait(TimeSpan.FromSeconds(15));
+                    });
+                }
+                else Globals.IsResyncing = true; // skip peer downloads
+                startup = StartupService.DownloadBlocksOnStart();
+                if (applying == "before the start's check")
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1));
+                    Assert.False(ForkRecoveryUtility.IsRecoveryInProgress); // it waits for the block before it reads anything
+                    Assert.False(startup.IsCompleted);
+                    Assert.Equal(0, replays);
+                }
+                else if (longApply)
+                {
+                    Assert.True(applies.Task.IsCompleted);
                     Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
                     await Task.Delay(TimeSpan.FromSeconds(31));
                     Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
