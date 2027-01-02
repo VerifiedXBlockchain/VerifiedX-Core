@@ -1066,10 +1066,13 @@ function vbtcReports(r){
   if(r.moreWaiting)out+=row('Waiting','and more',' org');
   return out;
 }
-/* A vault's transactions are looked up after it is first asked for: these rows alone are filled in again until that is done. */
+/* A vault's transactions are looked up after it is first asked for, and reports and servers come back: these rows alone are filled in again until no vault has anything to say. */
+var _reportsTimer=null;
 function vbtcReportsAgain(contracts,addr,times){
-  if(times>=8||!(contracts||[]).some(function(c){return c.bitcoinReporting&&c.bitcoinReporting.status==='Checking';}))return;
-  setTimeout(function(){
+  clearTimeout(_reportsTimer);
+  var open=(contracts||[]).map(function(c){return c.bitcoinReporting?c.bitcoinReporting.status:'NoDelaySeen';}).filter(function(s){return s!=='NoDelaySeen';});
+  if(!open.length)return;
+  _reportsTimer=setTimeout(function(){
     if(addr!==selAddr)return;
     fetchVBTC(addr).then(function(now){
       if(addr!==selAddr)return;
@@ -1077,8 +1080,8 @@ function vbtcReportsAgain(contracts,addr,times){
         now.forEach(function(c){if(c.scUID===d.getAttribute('data-reports'))d.innerHTML=vbtcReports(c.bitcoinReporting);});
       });
       vbtcReportsAgain(now,addr,times+1);
-    }).catch(function(){});
-  },4000);
+    }).catch(function(){if(addr===selAddr)vbtcReportsAgain(contracts,addr,times+1);});
+  },times<8&&open.indexOf('Checking')>=0?4000:30000);
 }
 
 /* ---- Withdrawals on a vault the chain watches: listed with their Bitcoin transaction; the vault signers pay them ---- */
