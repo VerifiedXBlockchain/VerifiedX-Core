@@ -20,7 +20,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("api/[controller]")]
-    [Route("api/[controller]/{somePassword?}")]
     [ApiController]
     public class V1Controller : ControllerBase
     {
@@ -78,11 +77,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Unlock the API using Password
         /// </summary>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("UnlockWallet/{password}")]
-        public async Task<string> UnlockWallet(string password)
+        [HttpPost("UnlockWallet")]
+        public async Task<string> UnlockWallet([FromBody] PasswordRequest request)
         {
+            var password = request.Password;
             var output = "";
 
             if (!string.IsNullOrWhiteSpace(Globals.APIPassword))
@@ -127,11 +127,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Lock the API using Password
         /// </summary>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("LockWallet/{password}")]
-        public async Task<string> LockWallet(string password)
+        [HttpPost("LockWallet")]
+        public async Task<string> LockWallet([FromBody] PasswordRequest request)
         {
+            var password = request.Password;
             var output = "";
 
             if (!string.IsNullOrWhiteSpace(Globals.APIPassword))
@@ -250,11 +251,12 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Enter a password that will store in the Globals.EncryptPassword in order for wallet to function
         /// </summary>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("GetEncryptedPassword/{**password}")]
-        public async Task<string> GetEncryptedPassword(string password)
+        [HttpPost("GetEncryptedPassword")]
+        public async Task<string> GetEncryptedPassword([FromBody] PasswordRequest request)
         {
+            var password = request.Password;
             var output = "False"; // this will only display if command not recognized.
             //use Id to get specific commands
             try
@@ -262,6 +264,7 @@ namespace VerifiedXCore.Controllers
 
                 if (!string.IsNullOrEmpty(password))
                 {
+                    password = VerifiedXCore.Services.WalletEncryptionService.StoredPassword(password);
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                         return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Password was incorrect. Please attempt again" });
                     Globals.EncryptPassword = password.ToSecureString();
@@ -369,17 +372,16 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Restores and HD Wallet
         /// </summary>
-        /// <param name="mnemonic"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        /// <param name="exactSpacing">Restore the wallet earlier versions made from a phrase with extra spaces instead
-        /// of the phrase's real wallet (the other one's used addresses are imported either way).</param>
-        [HttpGet("GetRestoreHDWallet/{mnemonic}")]
-        public async Task<string> GetRestoreHDWallet(string mnemonic, [FromQuery] bool exactSpacing = false)
+        [HttpPost("GetRestoreHDWallet")]
+        [ThisMachineOnly]
+        public async Task<string> GetRestoreHDWallet([FromBody] RestoreHDWalletRequest request)
         {
             var output = "";
             try
             {
-                var mnemonicRestore = await HDWallet.HDWalletData.RestoreHDWallet(mnemonic, exactSpacing: exactSpacing);
+                var mnemonicRestore = await HDWallet.HDWalletData.RestoreHDWallet(request.Mnemonic, exactSpacing: request.ExactSpacing);
 
                 output = JsonConvert.SerializeObject(new { Result = mnemonicRestore });
             }
@@ -394,12 +396,15 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// This is a permanent process of encrypting a wallet with a user supplied password.
         /// </summary>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("GetEncryptWallet/{password}")]
-        public async Task<string> GetEncryptWallet(string password)
+        [HttpPost("GetEncryptWallet")]
+        public async Task<string> GetEncryptWallet([FromBody] PasswordRequest request)
         {
+            var password = request.Password;
             var output = "";
+            if (string.IsNullOrWhiteSpace(password))
+                return JsonConvert.SerializeObject(new { Result = "Fail", Message = "Nothing was encrypted: the password holds nothing but spaces. Please choose another." });
             // NEW-01 (follow-up): the stored HD record decides, not the session flag (GetHDWallet on an existing HD wallet
             // used to clear the flag, and encryption then left the seed in plaintext).
             if(Globals.HDWallet == true || HDWallet.HDWalletData.GetHDWallet() != null)
@@ -458,17 +463,19 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Decrypts wallet encryption and allows functions to work.
         /// </summary>
-        /// <param name="password"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("GetDecryptWallet/{**password}")]
-        public async Task<string> GetDecryptWallet(string password)
+        [HttpPost("GetDecryptWallet")]
+        public async Task<string> GetDecryptWallet([FromBody] PasswordRequest request)
         {
+            var password = request.Password;
             var output = "";
 
             try
             {
                 if (!string.IsNullOrEmpty(password))
                 {
+                    password = VerifiedXCore.Services.WalletEncryptionService.StoredPassword(password);
                     if (VerifiedXCore.Services.WalletEncryptionService.RefusesUnlock(password))
                     {
                         password = "";
@@ -926,13 +933,11 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Imports a private key.
         /// </summary>
-        /// <param name="id"></param>
-        /// <param name="scan"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        /// <param name="legacy">VX-11: force the pre-fix derivation (for a key imported into an older wallet whose
-        /// address has no on-chain history yet). A legacy address WITH history is restored automatically.</param>
-        [HttpGet("ImportPrivateKey/{id}/{scan?}")]
-        public async Task<string> ImportPrivateKey(string id, bool scan = false, [FromQuery] bool legacy = false)
+        [HttpPost("ImportPrivateKey")]
+        [ThisMachineOnly]
+        public async Task<string> ImportPrivateKey([FromBody] ImportPrivateKeyRequest request)
         {
             //use Id to get specific commands
             var output = "Command not recognized."; // this will only display if command not recognized.
@@ -940,7 +945,7 @@ namespace VerifiedXCore.Controllers
             {
                 if(Globals.EncryptPassword.Length > 0)
                 {
-                    var account = await AccountData.RestoreAccount(id, scan, legacy: legacy);
+                    var account = await AccountData.RestoreAccount(request.PrivateKey, request.Scan, legacy: request.Legacy);
 
                     if (account == null)
                     {
@@ -962,7 +967,7 @@ namespace VerifiedXCore.Controllers
             }
             else
             {
-                var account = await AccountData.RestoreAccount(id, scan, legacy: legacy);
+                var account = await AccountData.RestoreAccount(request.PrivateKey, request.Scan, legacy: request.Legacy);
 
                 if (account == null)
                 {
@@ -1358,23 +1363,22 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Create a signature with provided private key and message
         /// </summary>
-        /// <param name="privKey"></param>
-        /// <param name="message"></param>
+        /// <param name="request"></param>
         /// <returns></returns>
-        [HttpGet("CreateSignatureFromPrivateKey/{privKey}/{**message}")]
-        public async Task<string> CreateSignatureFromPrivateKey(string privKey, string message, [FromQuery] bool legacy = false)
+        [HttpPost("CreateSignatureFromPrivateKey")]
+        [ThisMachineOnly]
+        public async Task<string> CreateSignatureFromPrivateKey([FromBody] SignWithPrivateKeyRequest request)
         {
             string output;
 
             try
             {
-                message = message.Replace("%2F", "/");
-                var account = await AccountData.RestoreAccount(privKey, false, true, legacy: legacy);
+                var account = await AccountData.RestoreAccount(request.PrivateKey, false, true, legacy: request.Legacy);
 
                 if (account == null || string.IsNullOrEmpty(account.Address))
                     return "Failed to use Private Key.";
 
-                var signature = SignatureService.CreateSignature(message, account.GetPrivKey, account.PublicKey);
+                var signature = SignatureService.CreateSignature(request.Message, account.GetPrivKey, account.PublicKey);
 
                 output = signature;
             }

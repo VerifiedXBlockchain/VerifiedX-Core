@@ -13,7 +13,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("bcapi/[controller]")]
-    [Route("bcapi/[controller]/{somePassword?}")]
     [ApiController]
     public class BCV1Controller : ControllerBase
     {

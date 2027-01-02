@@ -9,6 +9,7 @@ The point of this paper is to outline the config file setup and features it has.
 	+ a.	Type int
 	+ b.	Ex: APIPort=7292
 	+ c.	This is the port to call the API. This may be changed to whatever you want.
+	+ d.	Requests that hand the node a private key, viewing key to import, recovery phrase, seed or restore code are answered on the node's own machine only. A proxy on that machine must add the `X-Forwarded-For` header (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`), or the node takes what it passes on for a request of this machine.
 
 3.	WalletPassword (default is null)
 	+ a.	Type string
@@ -24,12 +25,15 @@ The point of this paper is to outline the config file setup and features it has.
 	+ a.	Type string
 	+ b.	Ex: APIPassword=SomePassword1234!
 	+ c.	This is a password set to lock down control of the API. This password must be inputted to call any API function.
-	+ d.    You will need to call UnlockWallet to unlock the API with this password.
+	+ d.    You will need to call UnlockWallet to unlock the API with this password. The password goes in the body of the request, never in the address:
+	  `curl -X POST -H "Content-Type: application/json" -d '{"Password":"SomePassword1234!"}' http://localhost:7292/api/V1/UnlockWallet`
 
 6.	AlwaysRequireAPIPassword (default is false)
 	+ a.	Type boolean
 	+ b.	Ex: AlwaysRequireAPIPassword=true
-	+ c.	If set to true then you must include the password in all API request.
+	+ c.	If set to true then you must include the password in all API request, in the `apipassword` header:
+	  `curl -H "apipassword: SomePassword1234!" http://localhost:7292/api/V1/GetWalletInfo`
+	+ d.	A password with characters a header can't carry (accents, a space at either end) is sent percent-encoded.
 
 7.	APICallURL (default is null)
 	+ a.	Type string

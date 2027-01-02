@@ -161,7 +161,7 @@ namespace VerifiedXCore.Tests
 
         private static async Task<Transaction> TheWalletsRecover(string restoreCode, string reserve, string password, string? take = null, string? leave = null)
         {
-            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(restoreCode, reserve, password, take, leave));
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(new() { RestoreCode = restoreCode, Address = reserve, Password = password, Take = take, Leave = leave }));
             BuiltWithNoPeer(answer);
             return TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE && t.FromAddress == reserve);
         }

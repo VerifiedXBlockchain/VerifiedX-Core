@@ -2,6 +2,7 @@
 using VerifiedXCore.Models;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace VerifiedXCore.Services
 {
@@ -94,6 +95,32 @@ namespace VerifiedXCore.Services
 		/// when that account's key is still stored in plaintext (an account from before encryption): any password unlocked.
 		/// </summary>
 		public static bool RefusesUnlock(string? password) => Globals.IsWalletEncrypted && !IsWalletPassword(password);
+
+		/// <summary>
+		/// The wallet's password as it is stored, from what its owner typed. The password used to travel in the web address, and the
+		/// wallet was encrypted with what arrived: "Summer#2024" arrived as "Summer" and opened the wallet, because every unlock was
+		/// cut the same way. It arrives whole now, so when what was typed does not open the wallet, what an address would have made
+		/// of it is tried. What was typed comes back when nothing opens the wallet.
+		/// </summary>
+		public static string StoredPassword(string typed) =>
+			RefusesUnlock(typed) ? AsAnAddressCarriedIt(typed).FirstOrDefault(IsWalletPassword) ?? typed : typed;
+
+		/// <summary>
+		/// What arrived of a password in a web address. Sent as typed, it ended at the first # or ?, a slash at an end was dropped
+		/// (one in the middle matched no route, so nothing was encrypted) and %41 arrived as A. The desktop wallet also wrote a %xx
+		/// that is no text in capitals. Sent percent-encoded, / arrived as %2F and, from some encoders, a space as +; an encoder that
+		/// leaves # and ? alone lost what follows them. An address ends at 8,192 characters, so nothing longer ever arrived.
+		/// </summary>
+		internal static IEnumerable<string> AsAnAddressCarriedIt(string typed)
+		{
+			if (typed.Length > 8192) return Array.Empty<string>();
+			static string Decoded(string sent) => string.Concat(Regex.Split(sent, "(%2[Ff])").Select((part, i) => i % 2 == 1 ? part : Uri.UnescapeDataString(part)));
+			var cut = typed.Split('#', '?')[0];
+			var desktop = Regex.Replace(Regex.Replace(cut, @"^(?:\.?[/\\])+", "").TrimEnd('/', '\\'), "%[0-9A-Fa-f]{2}", m => m.Value.ToUpperInvariant());
+			var sent = new[] { Decoded(desktop), Decoded(cut.TrimEnd('/')), cut.TrimEnd('/'), typed.TrimEnd('/') };
+			var encoded = from space in new[] { " ", "+" } from slash in new[] { "%2F", "%2f" } select typed.Replace(" ", space).Replace("/", slash);
+			return sent.Concat(encoded).Where(p => p.Length > 0 && p != typed).Distinct();
+		}
 
 		/// <summary>
 		/// VX-13 (follow-up): true when <paramref name="password"/> is this wallet's encryption password — it opens a

@@ -212,7 +212,7 @@ namespace VerifiedXCore.Tests
                 await ClientCallService.DownloadAcceptedAssetsAsync(queue, DateTime.UtcNow);
                 Assert.False(queue.FindById(row.Id).IsDownloaded);
 
-                var answer = await new RSV1Controller().GetReserveAccountNFTAssets(_contract, reserve.Address, "password");
+                var answer = await new RSV1Controller().GetReserveAccountNFTAssets(new() { SmartContractUID = _contract, Address = reserve.Address, Password = "password" });
 
                 Assert.True((bool)Newtonsoft.Json.Linq.JObject.Parse(answer)["Success"]!, answer);
                 await ClientCallService.DownloadAcceptedAssetsAsync(queue, DateTime.UtcNow);

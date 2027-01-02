@@ -25,6 +25,14 @@ namespace VerifiedXCore.Utilities
     [AttributeUsage(AttributeTargets.Method)]
     public sealed class OperatorRouteAttribute : Attribute { }
 
+    /// <summary>
+    /// Marks a route that is given a private key, seed, recovery phrase or restore code: it answers a program on the node's own
+    /// machine only, whatever else the node asks of its callers (an API token, a password). Someone at another machine signs
+    /// there and sends the finished transaction, so no key crosses a network. Guarded where the operator's routes are.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class ThisMachineOnlyAttribute : Attribute { }
+
     public static class OperatorRoutes
     {
         public const string NotThisMachine = "Operator endpoint — localhost only.";
@@ -206,7 +214,8 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// Why a request is not taken for one of a program on this machine, or null: the first two parts of <see cref="Refusal"/>. Whose
-        /// program it is stays open, so it opens no route: it is for what such a request is to be served before others (ContractRequestReads).
+        /// program it is stays open, so it opens no route of the operator's: it is for what such a request is to be served before others
+        /// (ContractRequestReads), and for the routes that are given a key (<see cref="IsFromThisMachine"/>).
         /// </summary>
         internal static string? NotFromThisMachine(HttpContext context)
         {
@@ -217,14 +226,29 @@ namespace VerifiedXCore.Utilities
                 context.Request.Headers["Sec-Fetch-Site"].ToString(), openApi: false);
         }
 
+        /// <summary>What a proxy adds to a request it passes on: one on this machine may name this machine as its host too.</summary>
+        private static readonly string[] PassedOn = { "X-Forwarded-For", "Forwarded", "X-Real-IP" };
+
+        /// <summary>Whether a request comes from a program on this machine, and was not passed on by a proxy here for someone elsewhere.</summary>
+        internal static bool IsFromThisMachine(HttpContext context) =>
+            NotFromThisMachine(context) == null && !PassedOn.Any(context.Request.Headers.ContainsKey);
+
+        public const string KeysStayHere = "This route is given a key, recovery phrase, seed or restore code, so it answers only on the machine the node runs on (at localhost or 127.0.0.1). Call it there. To send from another machine, sign on that machine and send the finished transaction.";
+
         /// <summary>The command an operator runs for a route of theirs, with the token read from its file.</summary>
         public static string CurlHint(string method, string url) =>
             $"curl -X {method} -H \"{TokenHeader}: <contents of {TokenPath}>\" {url}";
 
-        /// <summary>Refuses a request for a marked route that is not the operator's, before the route runs. Goes after UseRouting.</summary>
+        /// <summary>
+        /// Refuses a request for a route marked [OperatorRoute] that is not the operator's, and one for a route marked
+        /// [ThisMachineOnly] that is not from this machine, before the route runs. Goes after UseRouting.
+        /// </summary>
         public static IApplicationBuilder UseOperatorRoutes(this IApplicationBuilder app) => app.Use(async (context, next) =>
         {
-            if (context.GetEndpoint()?.Metadata.GetMetadata<OperatorRouteAttribute>() != null && Refusal(context) is { } why)
+            var marks = context.GetEndpoint()?.Metadata;
+            var why = marks?.GetMetadata<OperatorRouteAttribute>() != null ? Refusal(context)
+                : marks?.GetMetadata<ThisMachineOnlyAttribute>() != null && !IsFromThisMachine(context) ? KeysStayHere : null;
+            if (why != null)
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = why }));

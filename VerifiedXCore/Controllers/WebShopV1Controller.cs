@@ -13,7 +13,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("wsapi/[controller]")]
-    [Route("wsapi/[controller]/{somePassword?}")]
     [ApiController]
     public class WebShopV1Controller : ControllerBase
     {

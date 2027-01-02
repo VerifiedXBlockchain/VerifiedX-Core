@@ -9,7 +9,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("voapi/[controller]")]
-    [Route("voapi/[controller]/{somePassword?}")]
     [ApiController]
     public class VOV1Controller : ControllerBase
     {
