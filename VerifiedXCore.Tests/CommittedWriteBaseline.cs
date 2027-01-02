@@ -71,7 +71,7 @@ namespace VerifiedXCore.Tests
             ["Services/StateTreiSyncService.cs"] = 2,
             ["Services/ValidatorBond.cs"] = 3,
             ["Services/ValidatorSeats.cs"] = 2,
-            ["Services/ValidatorService.cs"] = 10,
+            ["Services/ValidatorService.cs"] = 11, // the newest: the wallet's own account, as its exit switches validating off
             ["Services/WalletService.cs"] = 2,
             ["Utilities/BlockRollbackUtility.cs"] = 5,
             ["Utilities/NFTAssetFileUtility.cs"] = 1,

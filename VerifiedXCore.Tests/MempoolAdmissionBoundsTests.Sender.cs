@@ -238,9 +238,7 @@ namespace VerifiedXCore.Tests
                         AvailableBalance = 100M, LockedBalance = 2M,
                     };
                     await ReserveAccount.SaveReserveAccount(account);
-                    Assert.False(await WalletService.SendReserveTransaction(tx, account, onlyIfPooled: true));
-                    var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendReserveTransaction(tx, account));
-                    Assert.True(TransactionData.IsMempoolRefusal(refusal.Message));
+                    Assert.Contains("did not take it", await WalletService.SendReserveTransaction(tx, account));
                     var saved = ReserveAccount.GetReserveAccountSingle(account.Address)!;
                     Assert.Equal(100M, saved.AvailableBalance);
                     Assert.Equal(2M, saved.LockedBalance);
@@ -249,8 +247,7 @@ namespace VerifiedXCore.Tests
                 {
                     var account = new Account { Address = _sender.Address, PublicKey = _sender.Pub, Balance = 100M, IsValidating = validating };
                     AccountData.GetAccounts().Insert(account);
-                    var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendTransaction(tx, account));
-                    Assert.True(TransactionData.IsMempoolRefusal(refusal.Message));
+                    Assert.Contains("did not take it", await WalletService.SendTransaction(tx, account));
                     var saved = AccountData.GetSingleAccount(account.Address)!;
                     Assert.Equal(100M, saved.Balance);
                     Assert.Equal(validating, saved.IsValidating);

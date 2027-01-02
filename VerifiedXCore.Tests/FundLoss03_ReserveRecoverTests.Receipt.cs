@@ -78,9 +78,10 @@ namespace VerifiedXCore.Tests
             public async Task ToTheEnd() { for (var i = 0; ReserveRecovery.OpenOf(Address) != null; i++) { Assert.InRange(i, 0, 5); await Mined(); } }
         }
 
-        /// <summary>Sent as a wallet of its own does: Data as the JSON it is.</summary>
+        /// <summary>Sent as a wallet of its own does: Data as the JSON it is. A peer takes it: a Recover() no peer took is not answered as sent.</summary>
         private static async Task<JObject> SentRaw(Transaction tx)
         {
+            using var peers = new PeersTakeEverySend();
             var body = JObject.Parse(JsonConvert.SerializeObject(tx));
             if (tx.Data != null) body["Data"] = JToken.Parse(tx.Data);
             return JObject.Parse(await new TXV1Controller().SendRawTransaction(body));

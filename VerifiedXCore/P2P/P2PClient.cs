@@ -2326,57 +2326,130 @@ namespace VerifiedXCore.P2P
             }
         }
 
-        /// <summary>What the peers asked answered a relayed transaction: took it, refused it, or gave no answer in time.</summary>
-        public sealed record RelayAnswers(int Took, int Refused, int Unanswered)
+        /// <summary>
+        /// What the peers asked answered a relayed transaction: took it, refused it, or gave no answer in time; and to how
+        /// many peers connected in to this node it was pushed (they are not asked, do not answer, and whether it reached
+        /// them is not known).
+        /// </summary>
+        /// <param name="NotAsked">Peers not asked before the deadline because the relay queue was full: the transaction is
+        /// relayed to them when the queue frees (P2PClient.SendTXMempool), with no answer awaited.</param>
+        public sealed record RelayAnswers(int Took, int Refused, int Unanswered, int PushedToInbound = 0, int NotAsked = 0)
         {
             public int Asked => Took + Refused + Unanswered;
 
-            /// <summary>Why no peer has the transaction, or null when one took it.</summary>
-            public string? NoneTookReason() => Took > 0 ? null
-                : Asked == 0 ? "no peer is connected, so it was sent to nobody"
-                : $"none of the {Asked} peers asked took it ({Refused} refused it, {Unanswered} did not answer within {RelayAnswerLimit.TotalSeconds:0} seconds)";
+            /// <summary>No peer took it, and every peer that answered refused it (some may not have answered). Not proof that no
+            /// peer has it: a peer may refuse and still keep it, refuse one already in a block, or answer so unjudged when full.</summary>
+            public bool EveryAnswerRefused => Took == 0 && Refused > 0;
+
+            /// <summary>What the peers' answers come to, in one word: a peer took it; each of them refused it; this node is the
+            /// only one that has it; or none is known to have it and not each has said no (one was silent, was not asked, or was
+            /// only pushed it). <see cref="Unknown"/> is never read as a failure.</summary>
+            public string Status => Took > 0 ? TakenByPeers
+                : Asked + NotAsked + PushedToInbound == 0 ? HeldHere
+                : Refused > 0 && Unanswered + NotAsked + PushedToInbound == 0 ? RefusedByAll
+                : Unknown;
+            public const string TakenByPeers = "TakenByPeers", HeldHere = "HeldHere", RefusedByAll = "Refused", Unknown = "Unknown";
+
+            /// <summary>Why no peer is known to have the transaction, or null when one took it.</summary>
+            public string? NoneTookReason()
+            {
+                if (Took > 0) return null;
+                var also = new List<string>();
+                if (NotAsked > 0) also.Add($"{NotAsked} peer(s) were not asked in time because the relay queue was full, and it is relayed to them when it frees");
+                if (PushedToInbound > 0) also.Add($"it was pushed to {PushedToInbound} peer(s) connected in to this node, which do not answer (whether it reached them is not known)");
+                var rest = also.Count > 0 ? "; " + string.Join("; ", also) : "";
+                if (Asked == 0)
+                    return NotAsked == 0 && PushedToInbound == 0 ? "no peer is connected, so it was sent to nobody" : $"no peer answered{rest}";
+                return $"none of the {Asked} peers asked took it ({Refused} refused it, {Unanswered} did not answer in time){rest}";
+            }
         }
 
-        /// <summary>How long a relay that waits for its peers' answers waits for each.</summary>
+        /// <summary>How long a relay that waits for its peers' answers waits for them, all told.</summary>
         public static TimeSpan RelayAnswerLimit = TimeSpan.FromSeconds(5);
 
+        private static bool IsTake(string? answer) => answer is "ATMP" or "AIMP";
+
         /// <summary>
-        /// Sends a transaction to the peers as <see cref="SendTXMempool"/> does, and waits (at most <see cref="RelayAnswerLimit"/>)
-        /// for what each peer this node is connected to answers: "ATMP" or "AIMP" took it, "TFVP" refused it. For a send whose
-        /// sender must know whether it went anywhere (a reserve's Recover(), which is dead ten minutes after it is signed).
+        /// Sends a transaction to the peers this node connects to and waits for their answers: "ATMP" or "AIMP" took it,
+        /// "TFVP" refused it. It finishes as soon as one takes it, when every peer has answered, when this node begins to exit,
+        /// or at <see cref="RelayAnswerLimit"/> from its start, whichever is first; the limit covers the relay slots too (the
+        /// 100 ms slot every relay to the outbound peers takes, and for a validator one of the validator relay's HAL-16 slots).
+        /// Each slot is waited for on its own, so a full queue of the one does not hold back the answers of the other. Peers
+        /// connected in to this node are handed it as well, without waiting.
+        /// For a send whose sender must know whether it went anywhere (TransactionData.RelayOwn).
         /// </summary>
         public static async Task<RelayAnswers> SendTXMempoolAndHear(Transaction txSend)
         {
-            try { await ClientCallService.HubContext.Clients.All.SendAsync("GetMessage", "7777", txSend); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Telling connected clients of {txSend.Hash} failed: {ex.Message}", "P2PClient.SendTXMempoolAndHear()"); }
+            var deadline = new CancellationTokenSource(RelayAnswerLimit); // ends every ask; disposed once all have ended
+            var toValidators = !string.IsNullOrEmpty(Globals.ValidatorAddress);
+            static List<NodeInfo> Connected(IEnumerable<NodeInfo> nodes) =>
+                nodes.Where(x => x.IsConnected && x.Connection?.State == HubConnectionState.Connected).ToList();
+            var outbound = Connected(Globals.Nodes.Values);
+            var validators = toValidators ? Connected(Globals.ValidatorNodes.Values) : new List<NodeInfo>();
 
-            var asked = Globals.Nodes.Values.Where(x => x.IsConnected && x.Connection?.State == HubConnectionState.Connected)
-                .Select(x => (Node: x, Method: "SendTxToMempool")).ToList();
-            if (!string.IsNullOrEmpty(Globals.ValidatorAddress))
-            {
-                try { await ValidatorNode.HubContext.Clients.All.SendAsync("GetValMessage", "7777", txSend); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"Telling connected validators of {txSend.Hash} failed: {ex.Message}", "P2PClient.SendTXMempoolAndHear()"); }
-                asked.AddRange(Globals.ValidatorNodes.Values.Where(x => x.IsConnected && x.Connection?.State == HubConnectionState.Connected)
-                    .Select(x => (Node: x, Method: "SendTxToMempoolVals")));
-            }
-
-            var answers = await Task.WhenAll(asked.Select(async peer =>
+            int asked = 0, took = 0, refused = 0;
+            var oneTook = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task Ask(NodeInfo node, string method)
             {
                 try
                 {
-                    using var source = new CancellationTokenSource(RelayAnswerLimit);
-                    return await peer.Node.Connection.InvokeAsync<string>(peer.Method, txSend, source.Token);
+                    var answer = await node.Connection.InvokeAsync<string>(method, txSend, deadline.Token);
+                    if (answer == "TFVP") Interlocked.Increment(ref refused);
+                    if (!IsTake(answer)) return;
+                    Interlocked.Increment(ref took);
+                    oneTook.TrySetResult();
                 }
                 catch (Exception ex)
                 {
-                    ErrorLogUtility.LogError($"{peer.Method} of {txSend.Hash} to {peer.Node.NodeIP}: no answer ({ex.GetType().Name})", "P2PClient.SendTXMempoolAndHear()");
-                    return null;
+                    ErrorLogUtility.LogError($"{method} of {txSend.Hash} to {node.NodeIP}: no answer ({ex.GetType().Name})", "P2PClient.SendTXMempoolAndHear()");
                 }
-            }));
-            return new RelayAnswers(
-                answers.Count(a => a is "ATMP" or "AIMP"),
-                answers.Count(a => a == "TFVP"),
-                answers.Count(a => a is not ("ATMP" or "AIMP" or "TFVP")));
+            }
+            // The slot is held until every ask made in it has ended (the deadline ends them), as the relays nobody waits for hold it.
+            async Task AskAll(List<NodeInfo> nodes, string method, Func<CancellationToken, Task> takeSlot, Action? giveSlotBack)
+            {
+                if (nodes.Count == 0) return;
+                try { await takeSlot(deadline.Token); }
+                catch (OperationCanceledException) { return; }
+                try
+                {
+                    Interlocked.Add(ref asked, nodes.Count);
+                    await Task.WhenAll(nodes.Select(node => Ask(node, method)));
+                }
+                finally { giveSlotBack?.Invoke(); }
+            }
+
+            var all = Task.WhenAll(
+                AskAll(outbound, "SendTxToMempool", ClientCallService.TakeRelaySlot, null), // given back by the clock
+                AskAll(validators, "SendTxToMempoolVals", ValidatorNode.TakeBroadcastSlot, ValidatorNode.ReleaseBroadcastSlot));
+            _ = HandToInbound(txSend, toValidators);
+            await Task.WhenAny(all, oneTook.Task, VerifiedXCore.Services.NodeShutdown.Begins, Task.Delay(RelayAnswerLimit));
+
+            // Read once: asks still under way go on and may change them.
+            int tookNow = Volatile.Read(ref took), refusedNow = Volatile.Read(ref refused), askedNow = Volatile.Read(ref asked);
+            _ = Rest();
+            // Counted: the validators connected in to the validator hub it is pushed on. The ordinary push goes to the
+            // adjudicator hub, whose clients this node does not count, so it counts none.
+            return new RelayAnswers(tookNow, refusedNow, Math.Max(0, askedNow - tookNow - refusedNow),
+                toValidators ? Globals.P2PValDict.Count : 0, outbound.Count + validators.Count - askedNow);
+
+            // Peers whose slot did not come free before the deadline are relayed to as every other transaction is, on the queue
+            // with no deadline, so a send that waited too long for the queue still goes out.
+            async Task Rest()
+            {
+                await all;
+                deadline.Dispose();
+                if (asked < outbound.Count + validators.Count) await SendTXMempool(txSend);
+            }
+        }
+
+        /// <summary>Hands a transaction to the peers connected in to this node, as <see cref="SendTXMempool"/> does.</summary>
+        private static async Task HandToInbound(Transaction txSend, bool toValidators)
+        {
+            try { await ClientCallService.HubContext.Clients.All.SendAsync("GetMessage", "7777", txSend); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Telling connected clients of {txSend.Hash} failed: {ex.Message}", "P2PClient.HandToInbound()"); }
+            if (!toValidators) return;
+            try { await ValidatorNode.HubContext.Clients.All.SendAsync("GetValMessage", "7777", txSend); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Telling connected validators of {txSend.Hash} failed: {ex.Message}", "P2PClient.HandToInbound()"); }
         }
 
         #endregion

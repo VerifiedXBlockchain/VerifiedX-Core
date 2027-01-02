@@ -25,6 +25,9 @@ namespace VerifiedXCore.Tests
         private readonly (PrivateKey Key, string Pub, string Address) _sender = NewKey();
         private readonly (PrivateKey Key, string Pub, string Address) _receiver = NewKey();
 
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
+
         public RawTxNullDataTests()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), $"rawnull_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
@@ -40,6 +43,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
             Globals.CustomPath = _priorCustomPath;

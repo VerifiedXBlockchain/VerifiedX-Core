@@ -858,6 +858,10 @@ namespace VerifiedXCore.Controllers
                         {
                             output = JsonConvert.SerializeObject(new { Success = true, Message = $"Success! TX ID: {txResult.Item1.Hash}" });
                         }
+                        else
+                        {
+                            output = JsonConvert.SerializeObject(new { Success = false, Message = txResult.Item2 });
+                        }
                     }
                     else
                     {
@@ -893,6 +897,10 @@ namespace VerifiedXCore.Controllers
                     if (txResult.Item1 != null)
                     {
                         output = JsonConvert.SerializeObject(new { Success = true, Message = $"Success! TX ID: {txResult.Item1.Hash}" });
+                    }
+                    else
+                    {
+                        output = JsonConvert.SerializeObject(new { Success = false, Message = txResult.Item2 });
                     }
                 }
                 else
@@ -1486,6 +1494,13 @@ namespace VerifiedXCore.Controllers
                 var singleListing = Listing.GetSingleListing(listingId);
                 if(singleListing == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not find listing: {listingId}" });
+
+                if (!singleListing.IsSaleComplete && !string.IsNullOrEmpty(singleListing.SaleTXHash) && AuctionEngine.SettleWaitingSale(singleListing) == AuctionEngine.WaitingSale.Waits)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"The sale transaction {singleListing.SaleTXHash} still waits in this node's mempool, which sends it to the peers again. It is not made a second time. ListingId: {listingId}", Hash = singleListing.SaleTXHash });
+
+                // A sale that failed without a transaction used to be stored as complete as well.
+                if (singleListing.SaleHasFailed && !singleListing.IsSaleTXSent)
+                    singleListing.IsSaleComplete = false;
 
                 if (singleListing.IsSaleComplete)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"This listing has already completed its sale! ListingId: {listingId}" });
@@ -2173,7 +2188,7 @@ namespace VerifiedXCore.Controllers
 
             var result = await SmartContractService.CompleteSaleSmartContractTX(scUID, scStateTrei.OwnerAddress, purchaseAmount.Value, keySign);
 
-            return JsonConvert.SerializeObject(new { Success = result.Item1 == null ? false : true, Message = result.Item2 });
+            return JsonConvert.SerializeObject(new { Success = result.Item1 == null ? false : true, Message = result.Item2, Hash = result.Item1?.Hash });
         }
 
         /// <summary>

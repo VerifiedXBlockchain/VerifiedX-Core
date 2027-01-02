@@ -1405,7 +1405,7 @@ namespace VerifiedXCore.Commands
                                                     var result = await Adnr.CreateAdnrTx(address, name);
                                                     if (result.Item1 != null)
                                                     {
-                                                        Console.WriteLine("DNR Request has been sent to mempool.");
+                                                        Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, "DNR Request has been sent to mempool."));
                                                         MainMenuReturn();
                                                     }
                                                     else
@@ -1543,7 +1543,7 @@ namespace VerifiedXCore.Commands
                                                 var result = await Adnr.TransferAdnrTx(address, toAddr);
                                                 if (result.Item1 != null)
                                                 {
-                                                    Console.WriteLine("DNR Transfer Request has been sent to mempool.");
+                                                    Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, "DNR Transfer Request has been sent to mempool."));
                                                     MainMenuReturn();
                                                 }
                                                 else
@@ -1778,7 +1778,7 @@ namespace VerifiedXCore.Commands
                                 var result = await Adnr.DeleteAdnrTx(address);
                                 if (result.Item1 != null)
                                 {
-                                    Console.WriteLine("DNR Delete Request has been sent to mempool.");
+                                    Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, "DNR Delete Request has been sent to mempool."));
                                     MainMenuReturn();
                                 }
                                 else

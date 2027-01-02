@@ -132,7 +132,7 @@ namespace VerifiedXCore.Services
 
                         // This node sent its validator's exit. The registry now shows it inactive, which the checks below
                         // would "heal" with a heartbeat: that would undo the exit and resume the bond on its stake.
-                        if (Globals.ValidatorExitSent)
+                        if (ValidatorService.KeepsQuietAfterExit())
                         {
                             await Task.Delay(TimeSpan.FromMinutes(1));
                             continue;

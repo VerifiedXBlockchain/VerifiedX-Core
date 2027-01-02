@@ -16,7 +16,7 @@ namespace VerifiedXCore.Trillium
         {
             "BCV1.GetBeaconAssets",
             "BTCV2.GetvBTCBalance", "BTCV2.TokenizeBitcoin", "BTCV2.TransferOwnership", "BTCV2.WithdWithdrawalCoinRawTXrawalCoin",
-            "DSTV1.CancelListing", "DSTV1.CompleteNFTPurchase", "DSTV1.SaveListing",
+            "DSTV1.CancelListing", "DSTV1.CompleteNFTPurchase", "DSTV1.RetrySale", "DSTV1.SaveListing",
             "RSV1.GetReserveAccountNFTAssets", "RSV1.RecoverReserveAccountTx", "RSV1.ReserveTransferNFT", "RSV1.RestoreReserveAddress",
             "SCV1.AddNFTDataFromNetwork", "SCV1.CompleteTransferSale", "SCV1.CreateThumbnails", "SCV1.Devolve", "SCV1.Evolve", "SCV1.EvolveSpecific",
             "SCV1.GetAllSmartContracts", "SCV1.GetMintedSmartContracts", "SCV1.GetSingleSmartContract", "SCV1.GetSmartContractData",

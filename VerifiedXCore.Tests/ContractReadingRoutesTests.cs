@@ -107,13 +107,20 @@ namespace VerifiedXCore.Tests
         internal static IEnumerable<MethodBase> Calls(MethodBase method)
         {
             if (method.GetCustomAttribute<StateMachineAttribute>() is { } machine) yield return machine.StateMachineType.GetMethod("MoveNext", Own)!;
+            foreach (var (_, names) in Instructions(method))
+                if (names != null && AsWritten(method, names) is { } called) yield return called;
+        }
+
+        /// <summary>A method's compiled code, instruction by instruction, with the method an instruction names (of any assembly).</summary>
+        internal static IEnumerable<(OpCode Op, MethodBase? Names)> Instructions(MethodBase method)
+        {
             if (method.GetMethodBody()?.GetILAsByteArray() is not { } code) yield break;
             for (var at = 0; at < code.Length;)
             {
                 short value = code[at++];
                 if (value == 0xFE) value = (short)(0xFE00 | code[at++]);
                 var operand = Codes[value].OperandType;
-                if (operand is OperandType.InlineMethod or OperandType.InlineTok && Named(method, BitConverter.ToInt32(code, at)) is { } called) yield return called;
+                yield return (Codes[value], operand is OperandType.InlineMethod or OperandType.InlineTok ? Named(method, BitConverter.ToInt32(code, at)) : null);
                 at += operand switch
                 {
                     OperandType.InlineNone => 0,
@@ -126,10 +133,11 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static MethodBase? Named(MethodBase by, int token)
-        {
-            var called = by.Module.ResolveMember(token, by.DeclaringType!.IsGenericType ? by.DeclaringType.GetGenericArguments() : null, by.IsGenericMethod ? by.GetGenericArguments() : null) as MethodBase;
-            return called?.Module == by.Module ? by.Module.ResolveMethod(called.MetadataToken) : null; // as it is written, not as it is used
-        }
+        private static MethodBase? Named(MethodBase by, int token) =>
+            by.Module.ResolveMember(token, by.DeclaringType!.IsGenericType ? by.DeclaringType.GetGenericArguments() : null, by.IsGenericMethod ? by.GetGenericArguments() : null) as MethodBase;
+
+        /// <summary>A method of this assembly as it is written, not as it is used; null for one of another.</summary>
+        internal static MethodBase? AsWritten(MethodBase by, MethodBase called) =>
+            called.Module == by.Module ? by.Module.ResolveMethod(called.MetadataToken) : null;
     }
 }
