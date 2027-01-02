@@ -42,7 +42,6 @@ namespace VerifiedXCore.Tests
         /// <summary>The peers' answers to the next send of it (MempoolBroadcastService, which sends what waits again).</summary>
         private static async Task SentAgain(string hash, P2PClient.RelayAnswers answers)
         {
-            Assert.False(SendRecord.Of(hash)!.Asking);
             await With(answers, async () =>
             {
                 MempoolBroadcastService.ResetForTests();
@@ -115,6 +114,68 @@ namespace VerifiedXCore.Tests
             await Says("Refused", refused);
             await SentAgain(refused, new P2PClient.RelayAnswers(0, 0, 0));
             Assert.Equal(2, (int)(await Says("Refused", refused))["PeersRefused"]!);
+        }
+
+        /// <summary>
+        /// One that waits for two minutes or more goes out twice in one pass, the second time before the peers answered the first. That is no send
+        /// whose answers were lost: once each is in, it is what they come to, in either order. Until then, and where the node stops before, it is not known.
+        /// </summary>
+        [Theory]
+        [InlineData(0, 1)]
+        [InlineData(1, 0)]
+        public async Task TwoSendsUnderWayAtOnce_ComeToWhatBothWereAnswered(int first, int second)
+        {
+            var hash = await With(new P2PClient.RelayAnswers(0, 0, 0), () => Sent(raw: true));
+            var asked = new List<TaskCompletionSource<P2PClient.RelayAnswers>>();
+            var prior = TransactionData.HearPeers;
+            TransactionData.HearPeers = _ => { asked.Add(new()); return asked[^1].Task; };
+            try
+            {
+                MempoolBroadcastService.ResetForTests();
+                var (once, again) = MempoolBroadcastService.ToSend(TransactionData.GetPool().FindAll().ToList(), TimeUtil.GetTime() + 130);
+                Assert.True(await MempoolBroadcastService.SendOnceAsync(Assert.Single(once), 3));
+                Assert.True(await MempoolBroadcastService.SendOnceAsync(Assert.Single(again), 7));
+                Assert.Equal(2, asked.Count);
+                await Says("Unknown", hash, "the peers' answers are not in");
+
+                asked[first].SetResult(new P2PClient.RelayAnswers(0, 2, 0));
+                Assert.True(await Within(5, () => SendRecord.Of(hash)!.Refused == 2));
+                await Says("Unknown", hash, "the peers' answers are not in");
+                Restart();
+                await Says("Unknown", hash, "were lost when this node stopped");
+
+                asked[second].SetResult(new P2PClient.RelayAnswers(0, 2, 0));
+                Assert.True(await Within(5, () => !SendRecord.Of(hash)!.Asking));
+                await Says("Refused", hash);
+            }
+            finally { TransactionData.HearPeers = prior; }
+            await SentAgain(hash, new P2PClient.RelayAnswers(0, 3, 0)); // none is left under way
+            await Says("Refused", hash);
+        }
+
+        /// <summary>The answers of one send were lost, as the node stopped or as asking failed: a peer may have it, whatever others answer later.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASendWhoseAnswersWereLost_MayHaveReachedAPeer(bool stopped)
+        {
+            var hash = await With(new P2PClient.RelayAnswers(0, 0, 0), () => Sent(raw: true));
+            if (stopped)
+            {
+                var row = SendRecord.Of(hash)!;
+                row.Asking = true; // as the process before this one left it
+                DbContext.DB_Wallet.GetCollection<SendRecord>(SendRecord.CollectionName).Update(row);
+            }
+            else
+            {
+                var prior = TransactionData.HearPeers;
+                TransactionData.HearPeers = _ => Task.FromException<P2PClient.RelayAnswers>(new InvalidOperationException("no peers to be read"));
+                try { Assert.True(await MempoolBroadcastService.SendOnceAsync(TransactionData.GetPool().FindOne(x => x.Hash == hash), 3)); }
+                finally { TransactionData.HearPeers = prior; }
+                Assert.True(await Within(5, () => SendRecord.Of(hash) is { Asking: false, MayHaveReached: true }));
+            }
+            await SentAgain(hash, new P2PClient.RelayAnswers(0, 2, 0));
+            await Says("Unknown", hash, "it is not known whether a peer has it");
         }
 
         /// <summary>The node stops while the peers are asked: what they answered is not known, and that is what it says.</summary>

@@ -555,9 +555,9 @@ namespace VerifiedXCore.Data
         private static async Task<VerifiedXCore.P2P.P2PClient.RelayAnswers> HearAndRecord(Transaction transaction)
         {
             SendRecord.Sending(transaction);
-            var answers = await HearPeers(transaction);
-            SendRecord.Heard(transaction.Hash, answers);
-            return answers;
+            VerifiedXCore.P2P.P2PClient.RelayAnswers? answers = null;
+            try { return answers = await HearPeers(transaction); }
+            finally { SendRecord.Heard(transaction.Hash, answers); }
         }
 
         /// <summary>
