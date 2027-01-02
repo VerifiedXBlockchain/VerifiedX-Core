@@ -1530,6 +1530,27 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // A recovery rewrites the state without the block lock, once it has waited for the block under way. One that begins while
+        // the lock is held waits for it the same way, so the lock taken with none running keeps both out. It is let go while one
+        // runs: the recovery's own blocks need it.
+        private static async Task TakeBlockLockOutsideRecoveryAsync()
+        {
+            var gate = BlockValidatorService.ValidateBlockSemaphore;
+            var lastLog = Environment.TickCount64;
+            while (true)
+            {
+                if (await gate.WaitAsync(30_000))
+                {
+                    if (!ForkRecoveryUtility.IsRecoveryInProgress) return;
+                    gate.Release();
+                    await Task.Delay(100);
+                }
+                if (Environment.TickCount64 - lastLog < 30_000) continue;
+                LogUtility.Log("[STARTUP] Waiting for a block or a recovery to finish before checking what is stored.", "StartupService.DownloadBlocksOnStart");
+                lastLog = Environment.TickCount64;
+            }
+        }
+
         // Startup gets one chance to restore. A long validation can still be applying a
         // stored block, so keep the interlock across every wait and the restore itself.
         private static async Task<(long Target, bool Restored)?> RestoreAtStartAsync()
@@ -1598,17 +1619,25 @@ namespace VerifiedXCore.Services
                         }
                     }
 
-                    StateSnapshotService.ResetAfterFormatChange();
-                    var storedTip = BlockchainData.GetLastBlock()?.Height;
-                    if (storedTip != null)
-                        StateSnapshotService.DropDeletionRecordsAbove(storedTip.Value);
+                    // Blocks can arrive while the node starts. These steps judge what is stored by the tip, or by rows a block writes one
+                    // after the other, so none is applied or taken back meanwhile: the next block waits for them, and they for one under way.
+                    await TakeBlockLockOutsideRecoveryAsync();
+                    try
+                    {
+                        StateSnapshotService.ResetAfterFormatChange();
+                        var storedTip = BlockchainData.GetLastBlock()?.Height;
+                        if (storedTip != null)
+                            StateSnapshotService.DropDeletionRecordsAbove(storedTip.Value);
 
-                    // A burn a stop cut off between its writes is completed once, or the state flagged for a restore or rebuild.
-                    if (SlashingEvidence.AnyDebitPending()) SlashingEvidence.CompletePendingBurns();
+                        // A burn a stop cut off between its writes is completed once, or the state flagged for a restore or rebuild.
+                        if (SlashingEvidence.AnyDebitPending()) SlashingEvidence.CompletePendingBurns();
 
-                    // The slashing digest's table must be the one the evidence rows give (a table written by a build without
-                    // it, or restored from a slot without it, is not): otherwise the state is flagged for a restore or rebuild.
-                    SlashDigest.CheckAgainstEvidence("at startup");
+                        // The slashing digest's table must be the one the evidence rows give (a table written by a build without
+                        // it, or restored from a slot without it, is not): otherwise the state is flagged for a restore or rebuild.
+                        SlashDigest.CheckAgainstEvidence("at startup");
+                    }
+                    finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+                    StateSnapshotService.TryCheckpoint(); // after the lock: it can wait for a reader
 
                     var unread = StateTreiStatusService.CannotBeRead(); // (asked first: once it reads, so does what follows)
                     var treiStatus = StateTreiStatusService.GetStatus();
