@@ -69,7 +69,7 @@ namespace VerifiedXCore.Models
 
     /// <summary>
     /// This node's own record of a reserve's Recover(): which it was, and the block that carried it. What moved is in its parts
-    /// (<see cref="RecoveryReceiptPart"/>). Not chain state: kept for the reserves of this wallet and for what was sent through this
+    /// (<see cref="RecoveryReceiptPart"/>). Not chain state: kept for the reserves of this wallet and for those one was sent for through this
     /// node, written once a block is applied in full, in no snapshot, and read by no rule.
     /// </summary>
     public class RecoveryReceipt
@@ -88,6 +88,10 @@ namespace VerifiedXCore.Models
         private string _recovery = "", _blockHash = "";
         /// <summary>The reserve's nonce in the state before it was sent from here: while it is the same, no block has taken anything of the reserve's since.</summary>
         public long NonceBefore { get; set; }
+        /// <summary>The reserve's nonce in the state after the block that carried it, 0 when that is not known.</summary>
+        public long NonceAfter { get; set; }
+        /// <summary>Of one that was sent and is in no block: the blocks above this height were taken back after it was sent (the lowest such height), null when none were.</summary>
+        public long? TakenBackTo { get; set; }
         /// <summary>When it was sent through this node, 0 when it was seen in a block only; and the time of its recovery signature.</summary>
         public long SentAt { get; set; }
         public long SignedAt { get; set; }
@@ -111,6 +115,15 @@ namespace VerifiedXCore.Models
 
         internal static RecoveryReceipt? Of(string hash) => Rows().FindById(hash);
 
+        /// <summary>Whether this one moved the nonce on from where it was when <paramref name="sent"/> was sent from here.</summary>
+        internal bool MovedTheNonceSince(RecoveryReceipt sent) => Height > 0 && NonceAfter > sent.NonceBefore;
+
+        /// <summary>
+        /// Whether a block took this one after <paramref name="sent"/> was sent from here: whoever sent that one did not know of it. By the
+        /// nonce; and where blocks were taken back since, which had moved the nonce too, by the height. Not by the time: a block's is its maker's.
+        /// </summary>
+        internal bool TakenSince(RecoveryReceipt sent) => MovedTheNonceSince(sent) || (Height > 0 && Height > sent.TakenBackTo);
+
         /// <summary>Those of one reserve, the latest first, one not in a block yet before all. (The database takes two addresses that differ in letter case alone for one.)</summary>
         internal static List<RecoveryReceipt> OfReserve(string reserve) => Rows().Find(DbQuery.EQ(nameof(Reserve), reserve))
             .Where(r => r.Reserve == reserve).OrderByDescending(r => r.Height == 0 ? long.MaxValue : r.Height).ThenByDescending(r => r.SentAt).ToList();
@@ -129,12 +142,12 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>Notes the block that carried it.</summary>
-        internal static void InBlock(string hash, string reserve, string recovery, long height, string blockHash, long signedAt, bool ownReserve)
+        internal static void InBlock(string hash, string reserve, string recovery, long height, string blockHash, long signedAt, bool ownReserve, long nonceAfter)
         {
             lock (_write)
             {
                 var row = Of(hash) ?? new RecoveryReceipt { Id = hash };
-                (row.Reserve, row.Recovery, row.Height, row.BlockHash, row.SignedAt, row.HeldUpBy) = (reserve, recovery, height, blockHash, signedAt, Holds.Nothing);
+                (row.Reserve, row.Recovery, row.Height, row.BlockHash, row.SignedAt, row.NonceAfter, row.HeldUpBy) = (reserve, recovery, height, blockHash, signedAt, nonceAfter, Holds.Nothing);
                 Rows().Upsert(row);
                 if (ownReserve) return;
                 foreach (var old in OfReserve(reserve).Where(r => r.Height > 0).Skip(KeptOfOthers))
@@ -164,8 +177,13 @@ namespace VerifiedXCore.Models
                 foreach (var row in Rows().Find(DbQuery.GT(nameof(Height), height)).ToList())
                 {
                     if (row.SentAt == 0) { Rows().Delete(row.Id); continue; }
-                    (row.Height, row.BlockHash, row.HeldUpBy) = (0, "", Holds.Nothing);
+                    (row.Height, row.BlockHash, row.NonceAfter, row.HeldUpBy) = (0, "", 0, Holds.Nothing);
                     Rows().Upsert(row);
+                }
+                foreach (var sent in Rows().Find(DbQuery.EQ(nameof(Height), 0L)).ToList())
+                {
+                    sent.TakenBackTo = Math.Min(sent.TakenBackTo ?? height, height);
+                    Rows().Upsert(sent);
                 }
             }
         }
