@@ -14,6 +14,7 @@ using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.P2P;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -61,6 +62,9 @@ namespace VerifiedXCore.Tests
         /// <summary>Each mint this node started after a lock: the lock and the Base address it sends mintWithProof from.</summary>
         private readonly List<(string LockId, string From)> _mintsStarted = new();
         private readonly SemaphoreSlim _mintStarted = new(0);
+
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
 
         public BaseMintReadinessTests()
         {
@@ -121,6 +125,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             NodeHttp.PeerHandlerForTests = _priorHandler;
             BaseBridgeService.EthBalanceForTests = null;
             UserBridgeMintService.MintAfterLockForTests = null;
@@ -356,6 +361,113 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
             Assert.Equal(0, _nodes.Asked);
             Assert.Empty(_mintsStarted);
+        }
+
+        /// <summary>
+        /// A lock no peer took, every peer refusing it or none answering in time, waits in the mempool, which sends it again:
+        /// it is recorded and minted as any lock (nothing of it is taken back because of the peers' answers).
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ALockNoPeerTook_IsRecorded_AsItWaitsInTheMempool(bool everyPeerRefused)
+        {
+            TransactionData.HearPeers = _ => Task.FromResult(everyPeerRefused ? new P2PClient.RelayAnswers(0, 3, 0) : new P2PClient.RelayAnswers(0, 1, 2));
+
+            var answer = await BridgeToBase();
+
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Equal(1, Pooled());
+            Assert.NotNull(BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!));
+        }
+
+        /// <summary>
+        /// A block carries the lock while its send waits for the peers, before its record exists: the record saved afterwards
+        /// is marked confirmed with the chain's height, so the mint recovery finds it and the lock is not counted twice.
+        /// </summary>
+        [Fact]
+        public async Task ALockAppliedWhileItsSendWaits_HasItsRecordMarkedConfirmed()
+        {
+            TransactionData.HearPeers = tx =>
+            {
+                var data = JObject.Parse(tx.Data);
+                Assert.Equal(VBTCBridgeLockState.LockInsert.Inserted, VBTCBridgeLockState.InsertFromLockTx(tx, (string)data["ContractUID"]!, (string)data["LockId"]!,
+                    (decimal)data["Amount"]!, (long)data["AmountSats"]!, (string)data["EvmDestination"]!, 777));
+                return Task.FromResult(new P2PClient.RelayAnswers(0, 0, 1));
+            };
+
+            var answer = await BridgeToBase();
+
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            var record = BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!)!;
+            Assert.True(record.VfxLockConfirmedOnChain);
+            Assert.Equal(777, record.VfxLockBlockHeight);
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
+        /// <summary>
+        /// Two requests for one balance: the second comes while the first, which takes all of it, waits for its peers. The first already counts,
+        /// so the second is refused. Both were answered as made, and only one of them could be mined.
+        /// </summary>
+        [Fact]
+        public async Task ASecondBridgeOfTheSameBalance_WhileTheFirstWaitsForItsPeers_IsRefused()
+        {
+            var asked = new SemaphoreSlim(0);
+            var answerNow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TransactionData.HearPeers = async _ => { asked.Release(); await answerNow.Task; return new P2PClient.RelayAnswers(1, 0, 0); };
+            async Task<JObject> Bridge(decimal amount) => JObject.Parse(await new VBTCController().BridgeToBase(new VBTCBridgeLockPayload
+            {
+                SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = amount, EvmDestination = "0x" + new string('3', 40),
+            }));
+
+            var first = Bridge(0.7M);
+            Assert.True(await asked.WaitAsync(TimeSpan.FromSeconds(20)), first.IsCompleted ? (await first).ToString() : "the first lock asked no peer");
+            var second = await Bridge(0.7M);
+
+            Assert.False(second.Value<bool>("Success"), second.ToString());
+            Assert.Contains("Insufficient", second.Value<string>("Message"));
+            Assert.False(first.IsCompleted);
+            answerNow.SetResult();
+            Assert.True((await first).Value<bool>("Success"), first.Result.ToString());
+            Assert.Equal(1, Pooled());
+            Assert.Equal(0.7M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
+        /// <summary>A lock this node's own mempool refuses is answered as not sent, with its id, and keeps nothing back of the balance.</summary>
+        [Fact]
+        public async Task ALockTheOwnMempoolRefuses_IsAnsweredAsNotSent_WithItsId()
+        {
+            TransactionData.GetPool().InsertBulkSafe(Enumerable.Range(0, 200).Select(i => new Transaction // more than a sender may have waiting
+            {
+                Hash = $"waiting{i}", FromAddress = _holder.Address, ToAddress = "xSomeone", Nonce = 1_000 + i, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+            }));
+
+            var answer = JObject.Parse((string)((Microsoft.AspNetCore.Mvc.ObjectResult)await WalletSendPeerAnswerTests.ThroughTheApiFilter("VBTC", "BridgeToBase",
+                async () => new Microsoft.AspNetCore.Mvc.ObjectResult(await new VBTCController().BridgeToBase(new VBTCBridgeLockPayload
+                {
+                    SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = 0.7M, EvmDestination = "0x" + new string('3', 40),
+                })))).Value!);
+
+            Assert.False(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Contains(TransactionData.MempoolRefusedPrefix, answer.Value<string>("Message"));
+            Assert.Equal(("NotSent", 64), (answer.Value<string>("RelayStatus"), answer.Value<string>("Hash")!.Length));
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
+        /// <summary>The same for two that read the balance at the same moment: one is made, one is refused, whichever comes first.</summary>
+        [Fact]
+        public async Task TwoBridgesOfTheSameBalance_AtTheSameMoment_MakeOneLock()
+        {
+            TransactionData.HearPeers = async _ => { await Task.Delay(300); return new P2PClient.RelayAnswers(0, 1, 0); };
+            var answers = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => VBTCService.CreateBridgeLockTx(Vault, _holder.Address, 0.7M, "0x" + new string('3', 40),
+                pooled: (lockId, hash) => BridgeLockRecord.Save(new BridgeLockRecord
+                {
+                    LockId = lockId, SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = 0.7M, AmountSats = 70_000_000, EvmDestination = "0x" + new string('3', 40), VfxLockTxHash = hash,
+                })))));
+
+            Assert.Single(answers, a => a.Success);
+            Assert.All(answers.Where(a => !a.Success), a => Assert.Contains("Insufficient balance", a.TxHashOrError));
+            Assert.Equal(1, Pooled());
         }
 
         // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────

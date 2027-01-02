@@ -248,11 +248,8 @@ namespace VerifiedXCore.Models
                 if (result.Item1 == true)
                 {
                     voteTx.TransactionStatus = TransactionStatus.Pending;
-                    using var send = NodeShutdown.BeginSend();
-                    await TransactionData.AddToPool(voteTx);
-                    await TransactionData.AddTxToWallet(voteTx, true);
-                    await AccountData.UpdateLocalBalance(voteTx.FromAddress, (voteTx.Fee + voteTx.Amount));
-                    await P2PValidatorClient.SendTXMempool(voteTx);//send out to mempool
+                    if (await TransactionData.SendOwn(voteTx, voteTx.FromAddress, voteTx.Fee + voteTx.Amount) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(voteTx, notSent));
                     return (voteTx, "Success");
                 }
                 else

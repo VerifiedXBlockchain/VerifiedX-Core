@@ -682,7 +682,7 @@ namespace VerifiedXCore.Bitcoin
                                                     var result = await BitcoinAdnr.CreateAdnrTx(address, name, btcAddress);
                                                     if (result.Item1 != null)
                                                     {
-                                                        Console.WriteLine("DNR Request has been sent to mempool.");
+                                                        Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, "DNR Request has been sent to mempool."));
                                                         Console.WriteLine("......3");
                                                         Thread.Sleep(1000);
                                                         Console.WriteLine("......2");

@@ -240,5 +240,205 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorExitSent = priorSent;
             }
         }
+
+        /// <summary>
+        /// A validator that sends its exit and is turned on again while that exit still waits announces itself once the exit is out of the way,
+        /// in the same run: it stayed silent until the node was restarted, and lost its place. Nobody turning it on again, it stays quiet for
+        /// good: an announcement after the exit would undo it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AValidatorTurnedOnAgainWhileItsExitWaits_AnnouncesItselfOnceTheExitIsGone(bool turnedOnAgain)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit);
+            try
+            {
+                await StartTheRule();
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = false });
+                Validators.Validator.GetAll().InsertSafe(new Validators { Address = v.Address, UniqueName = "v", NodeIP = "SELF", IsActive = true });
+                Globals.ValidatorAddress = v.Address;
+                (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (false, true); // it validated until now
+
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                if (turnedOnAgain)
+                    Assert.Contains("Success! The requested account has been turned on", await new VerifiedXCore.Controllers.V1Controller().TurnOnValidator(v.Address));
+
+                // The exit waits: an announcement beside it would take its nonce, and mined after it would undo it.
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                var register = (Task)typeof(ValidatorService).GetMethod("SendVBTCV2RegistrationTx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, null)!;
+                Assert.Same(register, await Task.WhenAny(register, Task.Delay(TimeSpan.FromSeconds(5)))); // at once: nothing is sent
+                Assert.Equal(hash, Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == v.Address)).Hash);
+
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash); // mined
+                Assert.Equal(!turnedOnAgain, ValidatorService.KeepsQuietAfterExit());
+                Assert.Equal(!turnedOnAgain, Globals.ValidatorExitSent);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = prior;
+            }
+        }
+
+        /// <summary>
+        /// A node that restarts while its exit waits. Sending the exit switched validating off, before the peers were waited for, so such a node
+        /// starts as no validator and announces none. One whose operator had turned validating on again starts as a validator: quiet while the
+        /// exit waits, and no longer; it stayed silent until it was restarted once more.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANodeRestartedWhileItsExitWaits_AnnouncesItself_OnlyWhenItWasTurnedOnAgain(bool turnedOnAgain)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Validators.Validator.GetAll().InsertSafe(new Validators { Address = v.Address, UniqueName = "v", NodeIP = "SELF", IsActive = true });
+                Globals.ValidatorAddress = v.Address;
+                var onWhilePeersWereAsked = true;
+                TransactionData.HearPeers = _ =>
+                {
+                    onWhilePeersWereAsked = AccountData.GetSingleAccount(v.Address)!.IsValidating;
+                    return Task.FromResult(new P2PClient.RelayAnswers(0, 0, 0));
+                };
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+                Assert.False(onWhilePeersWereAsked);
+                if (turnedOnAgain)
+                    Assert.Contains("Success! The requested account has been turned on", await new VerifiedXCore.Controllers.V1Controller().TurnOnValidator(v.Address));
+
+                (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = ("", false, false); // as a start finds them
+                StartupService.SetValidator();
+                Assert.Equal(turnedOnAgain ? v.Address : "", Globals.ValidatorAddress);
+                // StartupValidatorProcess does nothing without one. Named in config.txt it is set all the same, with validating off.
+                Globals.ValidatorAddress = v.Address;
+
+                CleanAtStart();
+                Assert.Equal(hash, Assert.Single(PooledExitsOf(v)).Hash);
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash); // mined
+                Assert.Equal(!turnedOnAgain, ValidatorService.KeepsQuietAfterExit());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers) = prior;
+            }
+        }
+
+        /// <summary>
+        /// The operator's last act counts. Turned on while the stop still waits for the peers' answers, the validator stays on and announces
+        /// itself once the exit is mined. Turned off once more while that exit waits, it stays off and quiet, though a second exit is not sent.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task AValidatorTurnedOnAndOffAroundItsExit_DoesAsItWasToldLast(bool byTurnOff, bool offOnceMore)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                var api = new VerifiedXCore.Controllers.V1Controller();
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Validators.Validator.GetAll().InsertSafe(new Validators { Address = v.Address, UniqueName = "v", NodeIP = "SELF", IsActive = true });
+                Globals.ValidatorAddress = v.Address;
+                string? turnedOn = null;
+                TransactionData.HearPeers = async _ =>
+                {
+                    turnedOn = await api.TurnOnValidator(v.Address);
+                    return new P2PClient.RelayAnswers(0, 0, 0);
+                };
+
+                var answer = byTurnOff ? await api.TurnOffValidator("now") : await new VerifiedXCore.Bitcoin.Controllers.VBTCController().ExitValidator(v.Address);
+
+                Assert.Contains("Success! The requested account has been turned on", turnedOn);
+                var exit = Assert.Single(PooledExitsOf(v));
+                Assert.Contains(exit.Hash, answer);
+                Assert.DoesNotContain("has stopped validating", answer);
+                Assert.True(ValidatorService.IsValidating(v.Address));
+                Assert.NotNull(Validators.Validator.GetAll().FindOne(x => x.Address == v.Address)); // what it signs with
+                if (offOnceMore)
+                {
+                    TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(0, 0, 0));
+                    await Task.Delay(1100); // a later second: another exit, not the same one again
+                    Assert.Contains("was NOT sent", await api.TurnOffValidator("now"));
+                    Assert.False(ValidatorService.IsValidating(v.Address));
+                }
+
+                Assert.True(ValidatorService.KeepsQuietAfterExit()); // while the exit waits
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == exit.Hash); // mined
+                Assert.Equal(offOnceMore, ValidatorService.KeepsQuietAfterExit());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers) = prior;
+            }
+        }
+
+        /// <summary>An exit sent in this run, before the start-up clean-up that waits for the chain to be synced: the node stays quiet for good.</summary>
+        [Fact]
+        public async Task AnExitSentBeforeTheStartIsThrough_IsNotTakenForAStartAfterIt()
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = v.Address;
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+
+                CleanAtStart();
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash); // mined
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = prior;
+            }
+        }
+
+        private static void CleanAtStart() => typeof(ValidatorService).GetMethod("CleanStaleValidatorTxsFromMempool", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, null);
+
+        /// <summary>The route's answer says that the node stopped validating also when no peer took the exit yet.</summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task TheExitRoute_SaysTheNodeStopped_WhateverThePeersAnswer(int took)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = v.Address;
+                TransactionData.HearPeers = _ => Task.FromResult(new P2PClient.RelayAnswers(took, 2 - took, 0));
+
+                var result = await WalletSendPeerAnswerTests.ThroughTheApiFilter("VBTC", "ExitValidator",
+                    async () => new Microsoft.AspNetCore.Mvc.ObjectResult(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().ExitValidator(v.Address)));
+                var answer = JObject.Parse((string)((Microsoft.AspNetCore.Mvc.ObjectResult)result).Value!);
+
+                Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+                Assert.Contains("This node has stopped validating. The stake unlocks", (string)answer["Message"]!);
+                Assert.Equal(took == 1, ((string)answer["Message"]!).StartsWith("Exit transaction sent."));
+                Assert.Equal(Assert.Single(PooledExitsOf(v)).Hash, (string?)answer["ExitTxHash"]);
+                Assert.False(AccountData.GetSingleAccount(v.Address)!.IsValidating);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit, TransactionData.HearPeers) = prior;
+            }
+        }
     }
 }

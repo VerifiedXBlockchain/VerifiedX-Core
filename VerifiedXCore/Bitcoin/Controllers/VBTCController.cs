@@ -564,17 +564,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 if (string.IsNullOrWhiteSpace(address))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Address is required" });
+                var validating = VerifiedXCore.Services.ValidatorService.IsValidating(address.Trim());
                 var (ok, message) = await VerifiedXCore.Services.ValidatorService.SendValidatorExit(address.Trim());
-                var stopped = false;
-                if (ok && AccountData.GetSingleAccount(address.Trim())?.IsValidating == true)
-                {
+                // The exit switched it off: on again, it was turned on while the peers were waited for, and stays so.
+                var stopped = ok && validating && !VerifiedXCore.Services.ValidatorService.IsValidating(address.Trim());
+                if (stopped)
                     await VerifiedXCore.Services.ValidatorService.DoMasterNodeStop();
-                    stopped = true;
-                }
                 return JsonConvert.SerializeObject(new
                 {
                     Success = ok,
-                    Message = ok ? $"Exit transaction sent{(stopped ? ", and this node has stopped validating" : "")}. The stake unlocks {VerifiedXCore.Services.ValidatorBond.WaitForAnExitNowWords} after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
+                    Message = ok ? $"Exit transaction sent. {(stopped ? "This node has stopped validating. " : "")}The stake unlocks {VerifiedXCore.Services.ValidatorBond.WaitForAnExitNowWords} after it is mined; follow it with GetValidatorBond. If this validator holds key shares of vaults that hold coins, keep its node running with its key shares: it keeps signing for them, and their withdrawals still need its signature." : message,
                     ExitTxHash = ok ? message : null,
                     Bond = VerifiedXCore.Services.ValidatorBond.Describe(address.Trim()),
                 });
@@ -906,7 +905,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 s.RequestedAmount,
                 s.ArrivedAmount,
                 s.LockId,
-                s.Error
+                s.LockTxHash,
+                s.Error,
+                // Said of the run's latest transaction while no peer has taken it (as NotRelayedAnswer marks a send's answer).
+                Relayed = s.NotRelayed == null ? (bool?)null : false,
+                RelayStatus = s.NotRelayed?.Status,
+                Warning = s.NotRelayed == null ? null : NotRelayedAnswer.Warning(s.NotRelayed)
             });
         }
 
@@ -1221,7 +1225,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress, madeHere: true);
 
                 // Create and broadcast mint transaction
-                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
+                string? notSent = null;
+                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE, onNotSent: why => notSent = why);
                 if (scTx == null)
                 {
                     // NEW-26 (follow-up): the contract was refused; drop the local records saved above so no deposit
@@ -1230,7 +1235,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new
                     {
                         Success = false,
-                        Message = "Failed to create or broadcast smart contract transaction"
+                        Message = notSent ?? "Failed to create or broadcast smart contract transaction"
                     });
                 }
 
@@ -1555,13 +1560,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress, madeHere: true);
 
                 // Create and broadcast mint transaction
-                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
+                string? notSent = null;
+                var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE, onNotSent: why => notSent = why);
                 if (scTx == null)
                 {
                     // NEW-26 (follow-up): the contract was refused; drop the local records saved above so no deposit
                     // address for a contract that does not exist is kept or served.
                     try { VBTCContractV2.DeleteContract(scUID); SmartContractMain.SmartContractData.DeleteSmartContract(scUID); } catch { }
-                    return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to create or broadcast smart contract transaction" });
+                    return JsonConvert.SerializeObject(new { Success = false, Message = notSent ?? "Failed to create or broadcast smart contract transaction" });
                 }
 
                 if (Globals.VBTCDefaultAssetOnly)
@@ -2182,14 +2188,16 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var (ok, result) = await Services.VBTCCancellationVoteService.CastVote(cancellation, payload.Approve,
                     payload.Approve ? null : signedTxId,
-                    payload.Approve ? reason : $"operator reject; {reason}");
+                    payload.Approve ? reason : $"operator reject; {reason}", waitForAPeer: true);
                 if (!ok)
                     return JsonConvert.SerializeObject(new { Success = false, Message = result });
 
                 return JsonConvert.SerializeObject(new
                 {
                     Success = true,
-                    Message = "Vote transaction broadcast. It counts once it is mined.",
+                    Message = TransactionData.NotRelayedNoteFor(result) is { } waits
+                        ? $"Vote transaction accepted by this node. It counts once it is mined. {NotRelayedAnswer.Warning(waits)}"
+                        : "Vote transaction broadcast. It counts once it is mined.",
                     VoteTxHash = result,
                     CancellationUID = payload.CancellationUID,
                     Approve = payload.Approve,
@@ -4786,7 +4794,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 await SendRawVbtc(pendingTx);
 
-                // Mark contract as published
+                // Mark contract as published (one that waits in this node's mempool for a peer too)
                 try
                 {
                     // Extract scUID from TX data
@@ -5805,7 +5813,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = refusal });
                 var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
                     VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlData(control));
-                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx);
+                var (ok, why) = await VerifiedXCore.Bitcoin.Attestation.BtcReportService.SubmitAsync(tx, waitForAPeer: true);
                 return JsonConvert.SerializeObject(new { Success = ok, Message = ok ? "The exit control was sent." : why, Hash = ok ? tx.Hash : null });
             }
             catch (Exception ex)

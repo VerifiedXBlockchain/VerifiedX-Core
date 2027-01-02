@@ -109,6 +109,9 @@ namespace VerifiedXCore.Services
         /// <summary>An exit has begun, and nothing takes it back: the timers stay stopped (<see cref="Globals.StopAllTimers"/>).</summary>
         internal static bool Begun => _begun;
 
+        /// <summary>Done once an exit begins: for a wait on others inside a request, which the exit waits for.</summary>
+        internal static Task Begins => _begins.Task;
+
         /// <summary>
         /// Waits this long, or until an exit begins: false then, and what was waited for is given up. For a long wait inside a
         /// request, which the exit waits for.

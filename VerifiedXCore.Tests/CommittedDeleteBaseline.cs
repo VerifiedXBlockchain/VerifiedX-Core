@@ -44,7 +44,7 @@ namespace VerifiedXCore.Tests
             ["Services/SeatRollCallService.cs"] = 2,
             ["Services/SlashDigest.cs"] = 2,
             ["Services/SlashingEvidence.cs"] = 4,
-            ["Services/SmartContractService.cs"] = 8,
+            ["Services/SmartContractService.cs"] = 10, // this node's own upload queue
             ["Services/StartupService.cs"] = 9,
             ["Services/StateSnapshotService.cs"] = 11,
             ["Services/StateTreiStatusService.cs"] = 1,

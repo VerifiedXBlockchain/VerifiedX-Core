@@ -52,6 +52,8 @@ namespace VerifiedXCore.Tests
         /// <summary>Four registered validators that hold the validator balance.</summary>
         private readonly long _priorPathAudit = Globals.PathAuditRulesHeight;
         private readonly bool _priorFrostLibrary = Globals.FrostFFIAvailable;
+        /// <summary>A peer takes what this node sends from its wallet routes: what they relay is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
         protected readonly List<V> Signers = Enumerable.Range(0, 4).Select(_ => NewKey()).ToList();
         /// <summary>Registered and active, but without the validator balance.</summary>
         protected readonly V Unfunded = NewKey();
@@ -146,6 +148,7 @@ namespace VerifiedXCore.Tests
 
         private void PutBack()
         {
+            _peers.Dispose();
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
             (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);

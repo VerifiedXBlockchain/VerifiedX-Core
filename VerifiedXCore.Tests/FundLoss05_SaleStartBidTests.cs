@@ -325,11 +325,14 @@ namespace VerifiedXCore.Tests
         /// re-mint of the same UID (which clears the chain's purchase keys) let the old bid signature start a new sale that
         /// this wallet paid automatically, a second time.
         /// </summary>
-        [Fact]
-        public async Task ManualCompletion_UsesTheBid_SoARecycledUidCannotAutoPayItAgain()
+        /// <remarks>Both of the buyer's routes answer with the payment's transaction id.</remarks>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ManualCompletion_UsesTheBid_SoARecycledUidCannotAutoPayItAgain(bool byTheShopsRoute)
         {
             TipAtGate();
-            AccountData.GetAccounts().InsertSafe(new Account { Address = _victim.Address, PublicKey = _victim.Pub, PrivateKey = "0" + _victim.Key.secret.ToString("x") });
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _victim.Address, PublicKey = _victim.Pub, PrivateKey = "0" + _victim.Key.secret.ToString("x"), Balance = 1000M });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _victim.Address, Balance = 1000M, Nonce = 0 });
             var nft = ListedNft();
             var state = SmartContractStateTrei.GetSmartContractState(nft)!;
@@ -340,9 +343,13 @@ namespace VerifiedXCore.Tests
             SaveSentBid("key-manual", nft, BidStatus.Accepted, TimeUtil.GetTime());
             Assert.True(Bid.HasLocalSentBid(_victim.Address, "key-manual", 500M, nft));
 
-            // The buyer completes by hand (DSTV1Controller.CompleteNFTPurchase's call).
-            await SmartContractService.CompleteSaleSmartContractTX(nft, _seller.Address, 500M, "key-manual");
+            // The buyer completes by hand.
+            var answer = Newtonsoft.Json.Linq.JObject.Parse(byTheShopsRoute
+                ? await new VerifiedXCore.Controllers.DSTV1Controller().CompleteNFTPurchase("key-manual", nft)
+                : await new VerifiedXCore.Controllers.SCV1Controller().CompleteTransferSale("key-manual", nft));
 
+            Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+            Assert.Equal((string?)answer["Hash"], Assert.Single(TransactionData.GetPool().FindAll(), x => x.FromAddress == _victim.Address).Hash);
             Assert.False(Bid.HasLocalSentBid(_victim.Address, "key-manual", 500M, nft));
         }
 

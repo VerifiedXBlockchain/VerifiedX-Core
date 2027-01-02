@@ -46,6 +46,8 @@ namespace VerifiedXCore.Data
 
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            // Kept as failed it was made and never sent: the answer of the request that made it names it, as the wallet's list does.
+            if (transaction.TransactionStatus == TransactionStatus.Failed) NoteNotSent(transaction, "it failed before it was sent");
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
@@ -431,7 +433,28 @@ namespace VerifiedXCore.Data
         /// refused, so the work behind it (a bridge burn, say) was marked done and not tried again. Null when it was sent;
         /// otherwise why not, starting with <see cref="MempoolRefusedPrefix"/>.
         /// </summary>
-        public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
+        /// <param name="waitForAPeer">For a send a wallet endpoint answers: wait for the peers' answers
+        /// (<see cref="RelayOwn"/>) and give why not when none took it, in the words of <see cref="NotSentMessage"/>. A
+        /// background sender leaves it false: its transaction waits in the mempool, which sends it again.</param>
+        public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit, bool waitForAPeer = false)
+        {
+            if (await PoolOwnTransaction(transaction, balanceAddress, debit) is { } refused)
+            {
+                if (waitForAPeer) NoteNotSent(transaction, refused);
+                return refused;
+            }
+            if (waitForAPeer)
+                return await RelayOwn(transaction, pooled: true) is { } notSent ? NotSentMessage(transaction, notSent) : null;
+            await VerifiedXCore.P2P.P2PClient.SendTXMempool(transaction);
+            return null;
+        }
+
+        /// <summary>
+        /// The first half of <see cref="SubmitOwnTransaction"/>: into this node's mempool and, once that has it, its wallet,
+        /// before any peer is asked. Null when it waits there; otherwise why not.
+        /// </summary>
+        /// <param name="alsoRecord">What the caller keeps of a transaction that waits, written with the wallet's record.</param>
+        internal static async Task<string?> PoolOwnTransaction(Transaction transaction, string balanceAddress, decimal debit, Action? alsoRecord = null)
         {
             using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction, oneWaitingPerSender: true))
@@ -439,11 +462,153 @@ namespace VerifiedXCore.Data
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
                 return limit == null ? $"{MempoolRefusedPrefix} (it conflicts with one already waiting)." : $"{MempoolRefusedPrefix}: {limit}";
             }
-            await AddTxToWallet(transaction, true);
-            await AccountData.UpdateLocalBalance(balanceAddress, debit);
-            await VerifiedXCore.P2P.P2PClient.SendTXMempool(transaction);
+            if (alsoRecord != null) await RecordPooled(transaction, () => { alsoRecord(); return Task.CompletedTask; });
+            await RecordPooled(transaction, () => RecordOwn(transaction, balanceAddress, debit));
             return null;
         }
+
+        /// <summary>
+        /// The shared step of a send a wallet endpoint answers: into this node's mempool, then, only once the mempool has it,
+        /// into its wallet (<paramref name="record"/>), then out to the peers, whose answers are waited for
+        /// (<see cref="RelayOwn"/>). Null when it was accepted; otherwise why it was not sent, and nothing of it is recorded.
+        /// </summary>
+        internal static async Task<string?> SendOwn(Transaction transaction, Func<Task> record)
+        {
+            bool pooled;
+            using (VerifiedXCore.Services.NodeShutdown.BeginSend())
+            {
+                pooled = await AddToPool(transaction);
+                if (pooled) await RecordPooled(transaction, record);
+            }
+            return await RelayOwn(transaction, pooled);
+        }
+
+        /// <summary><see cref="SendOwn(Transaction, Func{Task})"/> with the usual record: the wallet's row, and <paramref name="debit"/> off the balance of <paramref name="balanceAddress"/>.</summary>
+        internal static Task<string?> SendOwn(Transaction transaction, string balanceAddress, decimal debit) =>
+            SendOwn(transaction, () => RecordOwn(transaction, balanceAddress, debit));
+
+        private static async Task RecordOwn(Transaction transaction, string balanceAddress, decimal debit)
+        {
+            await AddTxToWallet(transaction, true);
+            await AccountData.UpdateLocalBalance(balanceAddress, debit);
+        }
+
+        /// <summary>
+        /// Records a transaction that waits in this node's mempool in its wallet. It goes out whatever fails here (the mempool
+        /// sends it), so a fault in the wallet's own records is logged and not answered: told that it was not sent, the caller
+        /// would make a second one. As <see cref="SendSubmitted"/> does for one submitted already signed.
+        /// </summary>
+        internal static async Task RecordPooled(Transaction transaction, Func<Task> record)
+        {
+            try { await record(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"{transaction.Hash} waits in the mempool; recording it in the wallet failed: {ex}", "TransactionData.RecordPooled()"); }
+        }
+
+        /// <summary>
+        /// Sends a transaction this node made out to its peers and waits for their answers (P2PClient.SendTXMempoolAndHear,
+        /// at most P2PClient.RelayAnswerLimit in all), so the wallet endpoint can say what they did. A transaction this node's
+        /// mempool took (<paramref name="pooled"/>, what AddToPool answered) is answered as accepted whatever the peers
+        /// answered (null), and nothing is taken back because of their answers: a peer that answers it refused it may still
+        /// keep and relay it, it may be in a block already, and a peer at capacity answers so unjudged, so a send taken back
+        /// and sent again could be mined twice. When no peer took it the API marks the answer (NotRelayedAnswer): not relayed,
+        /// waiting in this node's mempool (which sends it again until it expires), the peers' counts, and not to send it
+        /// again. One this node's mempool refused is not relayed at all, and why is returned.
+        /// </summary>
+        public static async Task<string?> RelayOwn(Transaction transaction, bool pooled) =>
+            (await RelayOwnHeard(transaction, pooled)).NotSent;
+
+        /// <summary>The refusal a wallet endpoint gives for a transaction this node's mempool did not take (it is not relayed).</summary>
+        public const string NotPooledWords = "this node's mempool did not take it, so it was not sent to any peer";
+
+        /// <summary>What <see cref="RelayOwnHeard"/> found: whether a peer took it, whether it waits in this node's mempool,
+        /// why the wallet endpoint answers it as not sent (null when it is answered as accepted), and why no peer has it.</summary>
+        public sealed record OwnRelay(bool Relayed, bool WaitsInMempool, string? NotSent, string? NoneTook);
+
+        internal static async Task<OwnRelay> RelayOwnHeard(Transaction transaction, bool pooled)
+        {
+            if (!pooled)
+            {
+                // Which limit of its sender kept it out, when one did: what the owner can do about it.
+                var why = MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } limit ? $"{NotPooledWords} ({limit.TrimEnd('.')})" : NotPooledWords;
+                NoteNotSent(transaction, why);
+                ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {why}.", "TransactionData.RelayOwn()");
+                return new OwnRelay(false, false, why, why);
+            }
+            var answers = await HearPeers(transaction);
+            if (answers.NoneTookReason() is not { } noneTook)
+            {
+                // What was noted of an earlier send of it gives way, and whoever keeps that note finds out (TakenSince).
+                if (NotRelayed.ContainsKey(transaction.Hash)) NotRelayed[transaction.Hash] = (null, Environment.TickCount64);
+                return new OwnRelay(true, true, null, null);
+            }
+            // Looked at again after the wait: a block may have taken it out of the mempool meanwhile. One that cannot be looked up
+            // is answered as waiting: it was put there, and told that it was not sent its owner would send a second one.
+            bool stillWaits;
+            try { stillWaits = GetPool().FindOne(x => x.Hash == transaction.Hash) != null; }
+            catch (Exception ex) { stillWaits = true; ErrorLogUtility.LogError($"{transaction.Hash} could not be looked up in the mempool: {ex.Message}", "TransactionData.RelayOwn()"); }
+            NoteNotRelayed(transaction.Hash, waitsInMempool: stillWaits, answers, leftTheMempool: !stillWaits);
+            ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {(stillWaits ? WaitsHereWords : LeftTheMempoolWords)}.", "TransactionData.RelayOwn()");
+            return new OwnRelay(false, stillWaits, null, noneTook);
+        }
+
+        /// <summary>What a not-sent or not-relayed answer says of a transaction no peer took that waits in this node's
+        /// mempool: the mempool sends it to the peers again, so a second send of it could be mined beside it.</summary>
+        public const string WaitsHereWords = "It waits in this node's mempool, from which this node sends it to its peers again while it keeps it there: do not send it again";
+
+        /// <summary>What is said of a transaction no peer took that left this node's mempool while the peers were asked.</summary>
+        public const string LeftTheMempoolWords = "It is no longer in this node's mempool (a block may have taken it): check the chain before sending it again";
+
+        /// <summary>What the API knows of an own transaction no peer took (<see cref="RelayOwnHeard"/>).</summary>
+        /// <param name="WhyNotPooled">Why this node's own mempool did not take it (it was not sent at all); null when it did.</param>
+        public sealed record NotRelayedNote(string Hash, bool WaitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers Answers, bool LeftTheMempool = false, string? WhyNotPooled = null)
+        {
+            /// <summary>In one word: not sent (its own mempool refused it), or what the peers' answers come to. One that left the
+            /// mempool meanwhile may be in a block, whatever they answered.</summary>
+            public string Status => WaitsInMempool ? Answers.Status : LeftTheMempool ? VerifiedXCore.P2P.P2PClient.RelayAnswers.Unknown : NotSent;
+            public const string NotSent = "NotSent";
+        }
+
+        /// <summary>
+        /// This node's own transactions no peer took (<see cref="RelayOwnHeard"/>) in the last <see cref="NotRelayedKeptMs"/>,
+        /// with when each was noted, for a message that names one (<see cref="NotRelayedNoteFor"/>). The wallet API marks its
+        /// answers from the notes of its own request (NotRelayedAnswer), not from these. At most <see cref="NotRelayedKept"/>
+        /// are kept, the oldest given up first.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (NotRelayedNote? Note, long AtMs)> NotRelayed = new();
+        internal const int NotRelayedKept = 1024;
+        internal const long NotRelayedKeptMs = 10 * 60 * 1000;
+
+        /// <summary>Notes a transaction that was made and not sent to any peer, for the answer of the request that made it: its id and <paramref name="why"/>.</summary>
+        internal static void NoteNotSent(Transaction transaction, string why)
+        {
+            if (!string.IsNullOrEmpty(transaction.Hash))
+                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why.TrimEnd('.'));
+        }
+
+        private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool, string? whyNotPooled = null)
+        {
+            var note = new NotRelayedNote(hash, waitsInMempool, answers, leftTheMempool, whyNotPooled);
+            NotRelayedAnswer.Note(note);
+            var now = Environment.TickCount64;
+            NotRelayed[hash] = (note, now);
+            if (NotRelayed.Count <= NotRelayedKept) return;
+            foreach (var old in NotRelayed.Where(x => now - x.Value.AtMs > NotRelayedKeptMs).Select(x => x.Key).ToList())
+                NotRelayed.TryRemove(old, out _);
+            foreach (var old in NotRelayed.OrderBy(x => x.Value.AtMs).Take(Math.Max(0, NotRelayed.Count - NotRelayedKept)).Select(x => x.Key).ToList())
+                NotRelayed.TryRemove(old, out _);
+        }
+
+        /// <summary>What is known of an own transaction no peer took, by its hash (null when a peer took it, or it is long gone).</summary>
+        public static NotRelayedNote? NotRelayedNoteFor(string hash) => NotRelayed.TryGetValue(hash, out var held) ? held.Note : null;
+
+        /// <summary>Whether a peer took an own transaction on a later send of it, after none had (false when it is long gone).</summary>
+        internal static bool TakenSince(string hash) => NotRelayed.TryGetValue(hash, out var held) && held.Note == null;
+
+        /// <summary>Sends a transaction to the peers and hears their answers (P2PClient.SendTXMempoolAndHear). Test seam.</summary>
+        internal static Func<Transaction, Task<VerifiedXCore.P2P.P2PClient.RelayAnswers>> HearPeers = VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear;
+
+        /// <summary>What a wallet endpoint says of a transaction it made that no peer took (<see cref="RelayOwn"/>).</summary>
+        public static string NotSentMessage(Transaction transaction, string why) => $"Transaction {transaction.Hash} was not sent: {why}.";
 
         /// <summary>
         /// Sends a reserve's Recover() this node made, as <see cref="SubmitOwnTransaction"/> sends a transaction, and waits for
@@ -453,23 +618,44 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
-            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
-            var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(transaction);
-            var taken = await OwnReserveSend(transaction.FromAddress, async () =>
+            bool taken;
+            using (VerifiedXCore.Services.NodeShutdown.BeginSend())
             {
-                if (!await AddToPool(transaction)) return false;
-                await AddTxToWallet(transaction, true);
-                if (BeforeOwnBalanceWriteForTests is { } between) await between();
-                ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
-                return true;
-            });
-            if (!taken)
-                return "this node's mempool did not take it";
-            VerifiedXCore.Services.RecoveryReceipts.Sent(transaction, nonceBefore);
-            return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
-                ? $"{noneTook}. It waits in this node's mempool only"
-                : null;
+                var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(transaction);
+                taken = await OwnReserveSend(transaction.FromAddress, async () =>
+                {
+                    if (!await AddToPool(transaction)) return false;
+                    await RecordPooled(transaction, async () =>
+                    {
+                        await AddTxToWallet(transaction, true);
+                        if (BeforeOwnBalanceWriteForTests is { } between) await between();
+                        ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+                    });
+                    return true;
+                });
+                if (taken) VerifiedXCore.Services.RecoveryReceipts.Sent(transaction, nonceBefore);
+            }
+            return taken ? await RelayOwnRecover(transaction) : "this node's mempool did not take it";
         }
+
+        /// <summary>
+        /// Relays a reserve's Recover() this node's mempool took, made here or sent raw: reported sent only when a peer took
+        /// it, as the Recover endpoint does, since its signature is dead ten minutes after it is made. A second one is no
+        /// second spend (it replaces the first: MempoolEvictionUtility.GiveWayToRecover), and it stays in the mempool either
+        /// way. Null when a peer took it; otherwise why not.
+        /// </summary>
+        public static async Task<string?> RelayOwnRecover(Transaction transaction)
+        {
+            var heard = await RelayOwnHeard(transaction, pooled: true);
+            return heard.Relayed ? null : $"{heard.NoneTook}. {(heard.WaitsInMempool ? WaitsHereWords : LeftTheMempoolWords)}";
+        }
+
+        /// <summary>What is said of a Recover() no peer took (<see cref="RelayOwnRecover"/>): not sent when each peer refused it,
+        /// none is connected or this node's own mempool refused it; not known when a peer gave no answer.</summary>
+        public static string RecoverNotTakenMessage(Transaction transaction, string why) =>
+            NotRelayedNoteFor(transaction.Hash)?.Status == VerifiedXCore.P2P.P2PClient.RelayAnswers.Unknown
+                ? $"It is not known whether Recover() {transaction.Hash} reached a peer: {why}."
+                : $"Recover() {transaction.Hash} was not sent: {why}.";
 
         /// <param name="oneWaitingPerSender">This node's own transaction: once nonces are enforced it is not put beside another
         /// of its sender's waiting transactions (AccountStateTrei.NonceForOwnTransaction), judged under the admission lock, so
@@ -2929,13 +3115,14 @@ namespace VerifiedXCore.Data
         internal static Action? BeforeReceivedAdmittedForTests;
 
         /// <summary>
-        /// Records and sends a transaction a raw route has put in the pool. It goes out whatever fails here (a waiting transaction
-        /// is sent again until it is mined), so a fault in this node's own records is logged and not answered: told that it was
-        /// not sent, the caller would build and send a second one.
+        /// Records and sends a transaction a raw route has put in the pool, and waits for the peers' answers, so the API marks the
+        /// answer when none took it (<see cref="RelayOwn"/>, NotRelayedAnswer). It goes out whatever fails here (a waiting
+        /// transaction is sent again until it is mined), so a fault in this node's own records is logged and not answered: told
+        /// that it was not sent, the caller would build and send a second one.
         /// </summary>
         internal static async Task SendSubmitted(Transaction tx, Func<Task>? record = null, Func<Task>? send = null)
         {
-            send ??= () => P2P.P2PClient.SendTXMempool(tx);
+            send ??= () => RelayOwn(tx, pooled: true);
             foreach (var step in new[] { record, send })
             {
                 try { if (step != null) await step(); }

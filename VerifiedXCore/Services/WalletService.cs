@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
 
                     //RWCjeJ1pcwEqRS9ksgQs3987x78WVYsaFT
                     var result = await SendTXOut(fromAddress, toAddress, amount);
-                    Console.WriteLine(result);
+                    Console.WriteLine(result); // a send no peer took says so in its Message (WalletService.SendTXOut)
                 }
 
                 else
@@ -233,27 +233,27 @@ namespace VerifiedXCore.Services
                     }
 
                     nTx.TransactionStatus = TransactionStatus.Pending;
-                    await SendTransaction(nTx, account);
+                    var notSent = await SendTransaction(nTx, account);
 
                     // Update original TX status locally
                     var localTxDb = TransactionData.GetAll();
                     var localOriginalTx = localTxDb.FindOne(x => x.Hash == ReplacingTxHash);
-                    if (localOriginalTx != null)
+                    // Only while it still waits: a block may have mined it during the relay, and a replacement that was
+                    // not sent replaces nothing.
+                    if (localOriginalTx != null && notSent == null && localOriginalTx.TransactionStatus == TransactionStatus.Pending)
                     {
                         localOriginalTx.TransactionStatus = TransactionStatus.ReplacedByFee;
                         localTxDb.UpdateSafe(localOriginalTx);
                     }
 
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"RBF transaction has been broadcasted.", NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash });
+                    output = notSent != null
+                        ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash })
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = $"RBF transaction has been broadcasted.", NewHash = nTx.Hash, ReplacedHash = ReplacingTxHash });
                 }
                 else
                 {
                     output = JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not verified. Error: {result.Item2}" });
                 }
-            }
-            catch (InvalidOperationException ex) when (TransactionData.IsMempoolRefusal(ex.Message))
-            {
-                return JsonConvert.SerializeObject(new { Result = "Fail", Message = ex.Message });
             }
             catch (Exception ex)
             {
@@ -331,18 +331,14 @@ namespace VerifiedXCore.Services
                     }
 
                     nTx.TransactionStatus = TransactionStatus.Pending;
-                    await SendTransaction(nTx, account);
-
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = nTx.Hash });
+                    output = await SendTransaction(nTx, account) is { } notSent
+                        ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), Hash = nTx.Hash })
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = NotRelayedAnswer.Or(nTx.Hash, $"Transaction has been broadcasted."), Hash = nTx.Hash });
                 }
                 else
                 {
                     output = JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not verified. Error: {result.Item2}" });
                 }
-            }
-            catch (InvalidOperationException ex) when (TransactionData.IsMempoolRefusal(ex.Message))
-            {
-                return JsonConvert.SerializeObject(new { Result = "Fail", Message = ex.Message });
             }
             catch(Exception ex)
             {
@@ -437,65 +433,49 @@ namespace VerifiedXCore.Services
 
         }
 
-        private static InvalidOperationException PoolRefusal() =>
-            new InvalidOperationException(TransactionData.MempoolRefusedPrefix + ". It was not sent.");
-
-        private static async Task AdmitBeforeRecording(Transaction tx)
-        {
-            if (!await TransactionData.AddToPool(tx))
-                throw PoolRefusal();
-        }
-
-        public static async Task SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
-        {
-            using var send = NodeShutdown.BeginSend();
-            await AdmitBeforeRecording(txRequest);
-            if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
+        /// <summary>
+        /// Sends a transaction of an account of this wallet: into this node's mempool, its wallet and its local balance, and
+        /// out to the peers, waiting for their answers (TransactionData.SendOwn). Null when it was accepted, also when no peer
+        /// has taken it yet (the API marks that answer: NotRelayedAnswer); otherwise why it was not sent, for the caller to
+        /// say so (TransactionData.NotSentMessage): nothing of it was recorded.
+        /// </summary>
+        /// <param name="pooled">Run once this node's mempool has it, before the peers are asked: for a record that must not be
+        /// missing should the node stop while it waits for them.</param>
+        public static Task<string?> SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null, Action? pooled = null) =>
+            TransactionData.SendOwn(txRequest, async () =>
             {
-                var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());
-                ValidatorService.StopValidating(validator);
+                pooled?.Invoke();
+                if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                {
+                    var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());
+                    ValidatorService.StopValidating(validator);
+                }
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            }
-            else if (account.IsValidating)
-            {
-                await TransactionData.AddTxToWallet(txRequest, true);
-                await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
-            }
-            else
-            {
-                await TransactionData.AddTxToWallet(txRequest, true);
-                await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            }
-        }
-
-        /// <param name="onlyIfPooled">Return false on refusal. Callers that do not check a result get an exception instead.</param>
-        public static async Task<bool> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false, bool onlyIfPooled = false)
-        {
-            using var send = NodeShutdown.BeginSend();
-            var taken = await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
-            {
-                if (!await TransactionData.AddToPool(txRequest)) return false;
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                else
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                return true;
             });
-            if (!taken)
-            {
-                if (onlyIfPooled) return false;
-                throw PoolRefusal();
-            }
-            if (!string.IsNullOrEmpty(Globals.ValidatorAddress))
-                await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
-            else
-                await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            return true;
+
+        /// <summary>
+        /// Sends a transaction of a reserve account of this wallet as <see cref="SendTransaction"/> sends one. Null when it was
+        /// accepted; otherwise why it was not sent.
+        /// </summary>
+        public static async Task<string?> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        {
+            bool pooled;
+            using (NodeShutdown.BeginSend())
+                pooled = await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
+                {
+                    if (!await TransactionData.AddToPool(txRequest)) return false;
+                    await TransactionData.RecordPooled(txRequest, async () =>
+                    {
+                        await TransactionData.AddTxToWallet(txRequest, true);
+                        if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                            ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                        else
+                            ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                    });
+                    return true;
+                });
+            return await TransactionData.RelayOwn(txRequest, pooled);
         }
     }
 }
