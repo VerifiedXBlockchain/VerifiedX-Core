@@ -216,7 +216,7 @@ namespace VerifiedXCore.Tests
                 Assert.False((bool)empty["CanSend"]!);
                 Assert.Contains("Send 0.01 VFX to it first", (string?)empty["WhyNot"]);
                 // Refused by the wallet, or sent raw; and by a block.
-                var byTheWallet = JObject.Parse(await new RSV1Controller().RecoverReserveAccountTx(reserve.Info.RestoreCode, reserve.Address, Words));
+                var byTheWallet = JObject.Parse(await new RSV1Controller().RecoverReserveAccountTx(new() { RestoreCode = reserve.Info.RestoreCode, Address = reserve.Address, Password = Words }));
                 Assert.False((bool)byTheWallet["Success"]!);
                 Transaction Keyed(TransactionType type, string to, object? data, decimal amount = 0M) => SignedBy(reserve.Info.PrivateKey, reserve.Address, to, type, amount, data);
                 await Assert.ThrowsAnyAsync<Exception>(() => reserve.Sends());
@@ -287,19 +287,76 @@ namespace VerifiedXCore.Tests
             Assert.Equal((taken.Hash, "Complete"), ((string?)(await ReceiptOf(reserve.Address))["Hash"], (string?)(await ReceiptOf(reserve.Address))["Status"]));
         });
 
+        /// <summary>Somebody hands a domain name to the reserve, in the next block.</summary>
+        private static async Task HandedAName(AReserve reserve, string name)
+        {
+            var (key, pub) = NewKey();
+            var holder = AccountData.GetHumanAddress(pub);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder, Balance = 100M, Nonce = 0 });
+            Adnr.GetAdnr()!.InsertSafe(new Adnr { Address = holder, Name = name, TxHash = "h", Timestamp = TimeUtil.GetTime() });
+            await reserve.Mined(SignedBy(key.secret.ToString("x"), holder, reserve.Address, TransactionType.ADNR, Globals.ADNRRequiredRBX, new { Function = "AdnrTransfer()" }));
+            Assert.Equal(reserve.Address, Adnr.GetAdnr()!.FindAll().Single(n => n.Name == name).Address);
+        }
+
+        /// <summary>A name that is handed to the reserve after a recovery is no part of it: its receipt stays as it was, and the next preview lists the name.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANameHandedOverLater_ChangesNoReceipt(bool raw) => await WithAReserve(raw, async reserve =>
+        {
+            var recover = await reserve.Sends();
+            await reserve.Mined(recover);
+            await reserve.ToTheEnd();
+            var before = await ReceiptOf(recover.Hash);
+            Assert.Equal("Complete", (string?)before["Status"]);
+            await HandedAName(reserve, "later.vfx");
+            Assert.Equal(before.ToString(), (await ReceiptOf(recover.Hash)).ToString());
+            Assert.Equal(new[] { "DomainName|later.vfx|0|Stayed|NeverMoves" }, NotMoved(await Previewed(reserve.Address)));
+        });
+
+        /// <summary>
+        /// The preview asks for the fee the Recover() costs: with 0.000001 VFX more than that the owner is told to send it, and a block
+        /// takes it; with as little less the preview and the network refuse it. With names in its Data, and without.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task WithVfxForTheFeeAlone_ThePreviewSaysToSend_AndABlockTakesIt(bool raw, bool names) => await WithAReserve(raw, async reserve =>
+        {
+            string? take = null, leave = null;
+            void Holds(decimal vfx) { var row = Row(reserve.Address); row.Balance = vfx; StateData.GetAccountStateTrei().UpdateSafe(row); }
+            async Task<bool> CanSend() => (bool)(await Previewed(reserve.Address, take, leave))["CanSend"]!;
+            if (names)
+            {
+                Fill(reserve.Address, reserve.Info.RecoveryAddress, "a1:1", "a2:1");
+                (take, leave) = ("a2:1,a1:1", $"{Dust(3)},{Dust(4)}");
+            }
+            var fee = (await reserve.Sends(take, leave)).Fee;
+            Assert.InRange(fee, 0.00001M, 0.00003M);
+            TransactionData.GetPool().DeleteAllSafe();
+
+            // (A signature's length differs by a character or two, and what a raw sender writes into the other fields is their own.)
+            Holds(fee - 0.000001M);
+            Assert.False(await CanSend());
+            await Assert.ThrowsAnyAsync<Exception>(() => reserve.Sends(take, leave));
+            Assert.Empty(TransactionData.GetPool().FindAll());
+            Holds(fee + 0.000001M);
+            Assert.True(await CanSend());
+            var recover = await reserve.Sends(take, leave);
+            await reserve.Mined(recover);
+            await reserve.ToTheEnd();
+            Assert.Equal((names ? "CompleteSomeStayed" : "Complete", fee + 0.000001M - recover.Fee), ((string?)(await ReceiptOf(recover.Hash))["Status"], (decimal)(await ReceiptOf(recover.Hash))["VfxMoved"]!));
+        });
+
         /// <summary>A domain name that was handed to the reserve stays there for good: it is listed before and after, and nothing is said to be at the recovery address that is not.</summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task ANameOnTheReserve_IsListedAsStaying_BeforeAndAfter(bool raw) => await WithAReserve(raw, async reserve =>
         {
-            var (key, pub) = NewKey();
-            var holder = AccountData.GetHumanAddress(pub);
-            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder, Balance = 100M, Nonce = 0 });
-            Adnr.GetAdnr()!.InsertSafe(new Adnr { Address = holder, Name = "aname.vfx", TxHash = "h", Timestamp = TimeUtil.GetTime() });
-            await reserve.Mined(SignedBy(key.secret.ToString("x"), holder, reserve.Address, TransactionType.ADNR, Globals.ADNRRequiredRBX, new { Function = "AdnrTransfer()" }));
-            Assert.Equal(reserve.Address, Adnr.GetAdnr()!.FindAll().Single().Address);
-
+            await HandedAName(reserve, "aname.vfx");
             VerifiedXCore.Bitcoin.Models.BitcoinAdnr.GetBitcoinAdnr()!.InsertSafe(new VerifiedXCore.Bitcoin.Models.BitcoinAdnr { BTCAddress = "tb1q", RBXAddress = reserve.Address, Name = "aname.btc", TxHash = "h", Timestamp = TimeUtil.GetTime() });
 
             var expected = new[] { "DomainName|aname.btc|0|Stayed|NeverMoves", "DomainName|aname.vfx|0|Stayed|NeverMoves" };
@@ -410,20 +467,27 @@ namespace VerifiedXCore.Tests
             Assert.True((bool)(await Previewed(reserve.Address, "a1:1", Dust(3)))["CanSend"]!);
         });
 
-        /// <summary>What went to payees, however much, does not push what stayed off the list.</summary>
+        /// <summary>
+        /// What went to payees, however much, does not push what stayed off the list; what one page has no room for is on the next, and
+        /// what to do is said on each of them.
+        /// </summary>
         [Fact]
         public async Task WhatStayed_IsListed_HoweverMuchWentToPayees()
         {
             var hash = new string('7', 64);
             BlockchainData.GetBlocks().InsertSafe(new Block { Height = 5, Hash = "b5", Transactions = new List<Transaction>() });
             RecoveryReceipt.InBlock(hash, _reserve, _recoveryAddress, 5, "b5", signedAt: 1, ownReserve: true);
-            RecoveryReceiptPart.Keep(hash, 5, "b5", "", "4|", Enumerable.Range(0, RecoveryReceipts.MostNotMoved + 10)
+            RecoveryReceiptPart.Keep(hash, 5, "b5", "", "4|", Enumerable.Range(0, RecoveryReceipts.NotMovedPageSize + 10)
                 .Select(i => RecoveryItem.Of(RecoveryItem.Kinds.WaitingPayment, $"{i:x64}", 1M, RecoveryItem.Outcomes.ToPayee))
                 .Append(RecoveryItem.Of(RecoveryItem.Kinds.Token, "t:1", 5M, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.RecoveryAddressFull)).ToList());
             var receipt = await ReceiptOf(hash);
             Assert.Equal("t:1", (string?)receipt["NotMoved"]![0]!["Id"]);
-            Assert.Equal((RecoveryReceipts.MostNotMoved + 1, RecoveryReceipts.MostNotMoved + 10), (receipt["NotMoved"]!.Count(), (int)receipt["Counts"]!["ToPayee"]!));
+            Assert.Equal((RecoveryReceipts.NotMovedPageSize + 1, RecoveryReceipts.NotMovedPageSize + 10, 2), (receipt["NotMoved"]!.Count(), (int)receipt["Counts"]!["ToPayee"]!, (int)receipt["Pages"]!));
             Assert.NotEmpty(Steps(receipt));
+            var next = JObject.Parse(await new RSV1Controller().GetRecoveryReceipt(hash, 2));
+            Assert.Equal((10, 2), (next["NotMoved"]!.Count(), (int)next["Page"]!));
+            Assert.Equal(RecoveryReceipts.NotMovedPageSize + 11, receipt["NotMoved"]!.Concat(next["NotMoved"]!).Select(i => (string)i["Id"]!).Distinct().Count());
+            Assert.Equal(Steps(receipt), Steps(next));
         }
 
         /// <summary>While a block is applied, or the state is made anew, neither route answers from half of it.</summary>

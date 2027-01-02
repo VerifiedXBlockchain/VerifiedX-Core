@@ -105,10 +105,17 @@ namespace VerifiedXCore.Services
         {
             try
             {
+                ILookup<string, RecoveryItem>? names = null;
                 if (_block is { InFull: true } block)
                     foreach (var notes in block.All)
                     {
-                        try { Keep(block, notes); }
+                        try
+                        {
+                            // What no recovery moves, as it is once the Recover()'s own block is applied.
+                            if (notes.Hash != null)
+                                notes.Items.AddRange((names ??= StateData.NamesOn(block.All.Where(n => n.Hash != null).Select(n => n.Reserve).ToHashSet(StringComparer.Ordinal)))[notes.Reserve]);
+                            Keep(block, notes);
+                        }
                         catch (Exception ex) { Lost(block.Height, ex); }
                     }
             }
@@ -172,8 +179,8 @@ namespace VerifiedXCore.Services
 
         internal enum Statuses { NotInBlock, InProgress, Complete, CompleteSomeStayed, WaitingForHandover, Unknown }
 
-        /// <summary>How many moved things a page shows; and how many that did not (and as many that went to their payees), which are all on every page.</summary>
-        internal const int PageSize = 500, MostNotMoved = 5_000;
+        /// <summary>How many moved things a page shows; and how many that did not, and as many that went to their payees: nearly always all of them are on the first.</summary>
+        internal const int PageSize = 500, NotMovedPageSize = 5_000;
 
         /// <summary>The answer of <paramref name="read"/>, made between two blocks; null when blocks are applied without a pause, or the state is being made anew.</summary>
         internal const int SteadyMilliseconds = 3_000;
@@ -223,31 +230,35 @@ namespace VerifiedXCore.Services
             var (moved, notMoved, toPayees) = (new List<RecoveryItem>(), new List<RecoveryItem>(), new List<RecoveryItem>());
             var counts = new Dictionary<Outcomes, int>();
             var vaults = new Dictionary<string, RecoveryItem>(StringComparer.Ordinal); // those that wait to change hands
-            var (place, vfx, movedSeen, last) = ("", 0M, 0, 0L);
+            var (place, vfx, movedSeen, stayedSeen, payeesSeen, last, toCome) = ("", 0M, 0, 0, 0, 0L, 0);
+            var outcomes = new HashSet<(Outcomes, Reasons)>(); // of everything that did not move, whatever the page
+            void NotMoved(RecoveryItem item)
+            {
+                outcomes.Add((item.Outcome, item.Reason));
+                var (list, n) = item.Outcome == Outcomes.ToPayee ? (toPayees, payeesSeen++) : (notMoved, stayedSeen++);
+                if (n / NotMovedPageSize == page - 1) list.Add(item);
+            }
             var whole = receipt.Height > 0 && receipt.Id.Length > 0;
             foreach (var part in whole ? RecoveryReceiptPart.Of(receipt.Id) : Enumerable.Empty<RecoveryReceiptPart>())
             {
                 if (part.Height != last)
                 {
                     // Each goes on where the one before it ended, and is of a block this node still has: otherwise some are missing.
-                    if (part.From != place || (last == 0 && part.Height != receipt.Height) || BlockchainData.StoredBlockHashAt(part.Height) != part.BlockHash) { whole = false; break; }
-                    (place, last) = (part.To, part.Height);
+                    if (toCome != 0 || part.From != place || (last == 0 && part.Height != receipt.Height) || BlockchainData.StoredBlockHashAt(part.Height) != part.BlockHash) { whole = false; break; }
+                    (place, last, toCome) = (part.To, part.Height, part.Documents);
                 }
+                toCome--;
                 foreach (var item in part.Items)
                 {
                     if (item.Outcome == Outcomes.WaitsForHandover) { vaults[item.Id] = item; continue; }
                     counts[item.Outcome] = counts.GetValueOrDefault(item.Outcome) + 1;
-                    if (item.Outcome != Outcomes.Moved)
-                    {
-                        var list = item.Outcome == Outcomes.ToPayee ? toPayees : notMoved;
-                        if (list.Count < MostNotMoved) list.Add(item);
-                        continue;
-                    }
+                    if (item.Outcome != Outcomes.Moved) { NotMoved(item); continue; }
                     if (item.Kind is Kinds.Vfx or Kinds.WaitingPayment) vfx += item.Amount;
                     if (item.Kind == Kinds.Contract) vaults.Remove(item.Id); // its coins were buried before the recovery came to it
                     if (movedSeen++ / PageSize == page - 1) moved.Add(item);
                 }
             }
+            whole &= toCome == 0;
             var ended = whole && place == Ended;
             var known = ended || (whole && chain is { Open: true } && PlaceOf(chain) == place);
 
@@ -259,13 +270,8 @@ namespace VerifiedXCore.Services
                 if (movedSeen++ / PageSize == page - 1) moved.Add(vault.As(Outcomes.Moved));
             }
             if (waiting.Count > 0) counts[Outcomes.WaitsForHandover] = waiting.Count;
-            notMoved.InsertRange(0, waiting);
+            waiting.ForEach(NotMoved);
             notMoved.AddRange(toPayees);
-            if (receipt.Height > 0 && StateData.NamesOn(receipt.Reserve) is { Count: > 0 } names) // (one never leaves a reserve)
-            {
-                notMoved.InsertRange(0, names);
-                counts[Outcomes.Stayed] = counts.GetValueOrDefault(Outcomes.Stayed) + names.Count;
-            }
 
             var onReserve = counts.GetValueOrDefault(Outcomes.Stayed) + counts.GetValueOrDefault(Outcomes.ToReserve);
             var status = receipt.Height == 0 ? MayBeTaken(receipt) ? Statuses.Unknown : Statuses.NotInBlock
@@ -289,8 +295,9 @@ namespace VerifiedXCore.Services
                 NotMoved = notMoved.Select(Show).ToList(),
                 Moved = moved.Select(Show).ToList(),
                 Page = page,
-                Pages = Math.Max(1, (movedSeen + PageSize - 1) / PageSize),
-                NextSteps = NextSteps(notMoved, inProgress: chain?.Open == true),
+                // Of the longest of the lists: one that is shorter is empty on the last pages.
+                Pages = Math.Max(Math.Max(1, (movedSeen + PageSize - 1) / PageSize), (Math.Max(stayedSeen, payeesSeen) + NotMovedPageSize - 1) / NotMovedPageSize),
+                NextSteps = NextSteps(outcomes, inProgress: chain?.Open == true),
                 Others = all?.Where(r => r.Id != receipt.Id).Select(r => new { Hash = r.Id, r.Height }).ToList(),
             };
         }
@@ -356,7 +363,7 @@ namespace VerifiedXCore.Services
                 Moved = moved.Select(Show).ToList(),
                 // The list goes on: ask again with this as "from".
                 More = preview.More,
-                NextSteps = NextSteps(notMoved, inProgress: false),
+                NextSteps = NextSteps(notMoved.Select(i => (i.Outcome, i.Reason)).ToHashSet(), inProgress: false),
             };
         }
 
@@ -403,12 +410,13 @@ namespace VerifiedXCore.Services
             _ => null,
         };
 
-        /// <summary>What to do about <paramref name="items"/>, in order. Nothing when all of them moved or go by themselves.</summary>
-        internal static List<string> NextSteps(IReadOnlyCollection<RecoveryItem> items, bool inProgress)
+        /// <summary>What to do about what did not move, by what became of it and why, in order. Nothing when all of it goes by itself.</summary>
+        internal static List<string> NextSteps(IReadOnlySet<(Outcomes Outcome, Reasons Reason)> notMoved, bool inProgress)
         {
             var steps = new List<string>();
-            var reasons = items.Where(i => i.Outcome == Outcomes.Stayed).Select(i => i.Reason).ToHashSet();
-            var another = reasons.Overlaps(new[] { Reasons.RecoveryAddressFull, Reasons.SumTooLarge, Reasons.NamedToLeave, Reasons.Failed, Reasons.NotAtThatHeight, Reasons.Stopped }) || items.Any(i => i.Outcome == Outcomes.ToReserve);
+            var reasons = notMoved.Where(i => i.Outcome == Outcomes.Stayed).Select(i => i.Reason).ToHashSet();
+            var gaveWay = notMoved.Any(i => i.Outcome == Outcomes.ToReserve);
+            var another = reasons.Overlaps(new[] { Reasons.RecoveryAddressFull, Reasons.SumTooLarge, Reasons.NamedToLeave, Reasons.Failed, Reasons.NotAtThatHeight, Reasons.Stopped }) || gaveWay;
             if (reasons.Contains(Reasons.NeverMoves)) steps.Add("For the domain name there is nothing to do: it stays on the reserve, and holds nothing else back.");
             if (!another) return steps;
             if (inProgress) steps.Add("Wait until this recovery is complete: another Recover() is refused until then.");
@@ -418,7 +426,7 @@ namespace VerifiedXCore.Services
                     : "For the tokens that found no room: send tokens on from the recovery address first, then send another Recover().");
             if (reasons.Contains(Reasons.SumTooLarge))
                 steps.Add("For a token whose sum would be too large: it cannot go to the recovery address while that address holds so much of it. Send some of it on from there first, then send another Recover().");
-            if (reasons.Contains(Reasons.NamedToLeave) || items.Any(i => i.Outcome == Outcomes.ToReserve))
+            if (reasons.Contains(Reasons.NamedToLeave) || gaveWay)
                 steps.Add("A token that left the recovery address is on the reserve and stays yours: a later Recover() brings it back once there is room.");
             if (reasons.Contains(Reasons.Stopped))
                 steps.Add("For what the recovery did not come to: the reserve's recovery preview says whether something would stop another one, and what. Once nothing does, send another Recover().");

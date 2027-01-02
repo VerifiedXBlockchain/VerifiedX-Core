@@ -16,6 +16,12 @@ namespace VerifiedXCore.Data
         /// <summary>How much one answer goes through of what moves after the balances, as a block counts it: some hundreds of contracts.</summary>
         internal const long PreviewUnits = 1_500;
 
+        /// <summary>How many of the transfers that are due first one answer looks through, and how much of their Data.</summary>
+        internal const int MostDueRead = 2_000, MostDueDataRead = 4_000_000;
+
+        /// <summary>The length of a signature as it is written, at its longest: one differs from another by a character or two.</summary>
+        private const int SignatureChars = 185;
+
         /// <summary>Whether <paramref name="from"/> is a place a preview of <paramref name="reserve"/> ended at (<see cref="RecoveryPreview.More"/>).</summary>
         internal static bool IsPreviewPlace(string reserve, string from) =>
             from.Length is >= 2 and < 300 && from[0] is >= '0' and <= '3' && from[1] == '|' && (from.Length == 2 || from.AsSpan(2).StartsWith(reserve + "|", StringComparison.Ordinal));
@@ -41,9 +47,8 @@ namespace VerifiedXCore.Data
 
             var named = RecoveryTokens.Plan(row, recovery, height, take, leave);
             var cannot = named == null ? null : RecoveryTokens.Read(JObject.FromObject(new { Tokens = new { named.Take, named.Leave } }), height).Refusal;
-            // The largest Recover() there is, with the names this one has.
-            var fee = FeeCalcService.CalculateFeeForBytes(SameBlockDebitGuard.MostRecoverChars + (named?.Take.Concat(named.Leave).Sum(id => id.Length + 3) ?? 0));
-            if (row.Balance < fee)
+            // What the wallet's own would cost, with the names this one has.
+            if (row.Balance < ReserveAccount.UnsignedRecover(reserve, to, new string('s', SignatureChars), TimeUtil.GetTime(), named, row.Nonce).Fee)
                 cannot = $"The reserve holds too little VFX to pay for a Recover(). Send {TransactionValidatorService.CallBackRest} VFX to it first.";
             string? warning = null;
             List<RecoveryItem> balances;
@@ -59,7 +64,7 @@ namespace VerifiedXCore.Data
             if (string.IsNullOrEmpty(from))
             {
                 items.AddRange(balances);
-                items.AddRange(NamesOn(reserve));
+                items.AddRange(NamesOn(new[] { reserve })[reserve]);
             }
 
             // The rest, as the blocks would come to it.
@@ -71,29 +76,32 @@ namespace VerifiedXCore.Data
             bool TakenBack(ReserveTransactions send) => !atOnce ? TakesBack(r, send)
                 : height < Globals.PathAuditRulesHeight || send.TransactionType != TransactionType.TX || TakenBackAtOnce(send, height, now);
 
-            var (dueContracts, dueVbtc) = units > 0 && !atOnce ? DueToPayees(r) : (new(), new());
+            DueFirst? due = null; // read once it is asked for: the payments come before
             var end = warning == null ? ReserveRecovery.Parts.Done : ReserveRecovery.Parts.Contracts;
             while (r.Part < end && units > 0)
             {
+                if (r.Part is ReserveRecovery.Parts.Contracts or ReserveRecovery.Parts.Positions) due ??= atOnce ? new() : DueToPayees(r);
                 var (found, all) = Next(r, units, block, preview: true);
                 foreach (var part in found)
                 {
                     (r.After, units) = (part.Place, units - part.Units);
                     if (ItemOf(r.Part, part.Row) is not { } item) continue;
                     if (part.Row is ReserveTransactions send) item = TakenBack(send) ? item : item.As(RecoveryItem.Outcomes.ToPayee);
-                    else if (r.Part == ReserveRecovery.Parts.Contracts && dueContracts.Contains(item.Id)) item = item.As(RecoveryItem.Outcomes.ToPayee);
+                    else if (r.Part == ReserveRecovery.Parts.Contracts && due!.Contracts.Contains(item.Id)) item = item.As(RecoveryItem.Outcomes.ToPayee);
                     else if (r.Part == ReserveRecovery.Parts.Contracts && height >= Globals.VaultAccountingV3Height && LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(item.Id) != null)
                         item = item.As(RecoveryItem.Outcomes.WaitsForHandover);
-                    else if (r.Part == ReserveRecovery.Parts.Positions && dueVbtc.TryGetValue(item.Id, out var due))
+                    else if (r.Part == ReserveRecovery.Parts.Positions && due!.Vbtc.TryGetValue(item.Id, out var payees))
                     {
-                        if (item.Amount <= due) continue;
-                        item = RecoveryItem.Of(item.Kind, item.Id, item.Amount - due);
+                        if (item.Amount <= payees) continue;
+                        item = RecoveryItem.Of(item.Kind, item.Id, item.Amount - payees);
                     }
                     items.Add(item);
                 }
                 if (all) (r.Part, r.After) = (r.Part + 1, "");
             }
             if (warning != null && r.Part >= end) items.Add(PartItem("NFTs, contracts and vaults, token ownership, vBTC balances", RecoveryItem.Reasons.Stopped));
+            if (due is { Cut: true })
+                warning = "More payments and transfers are due first than this preview looks through: a contract or vBTC that is listed here as moving may go to the payee of one of them instead.";
             return new(height, to, cannot, warning, named, items, r.Part >= end ? null : $"{(int)r.Part}|{r.After}");
         }
 
@@ -109,19 +117,30 @@ namespace VerifiedXCore.Data
 
         private static decimal HeldOf(AccountStateTrei? row, string token) => row?.TokenAccounts?.FirstOrDefault(t => t?.SmartContractUID == token)?.Balance ?? 0M;
 
-        /// <summary>The contracts, and the vBTC of each vault, of transfers that were due and go to their payees before the recovery comes to them.</summary>
-        private static (HashSet<string> Contracts, Dictionary<string, decimal> Vbtc) DueToPayees(ReserveRecovery r)
+        /// <summary>The contracts, and the vBTC of each vault, of transfers that were due and go to their payees before the recovery comes to them; <see cref="Cut"/>: there are more than were read.</summary>
+        private sealed class DueFirst
         {
-            var (contracts, vbtc) = (new HashSet<string>(StringComparer.Ordinal), new Dictionary<string, decimal>(StringComparer.Ordinal));
-            if (r.PayBefore is not long before) return (contracts, vbtc);
-            var due = ReserveTransactions.GetReserveTransactionsDb()!.Find(DbQuery.Between(WaitingIndex, WaitingPlace(r.Reserve, 0, ""), WaitingPlace(r.Reserve, before, "")));
-            foreach (var send in due.Where(s => s.FromAddress == r.Reserve && s.TransactionType != TransactionType.TX && !TakesBack(r, s)))
+            public readonly HashSet<string> Contracts = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, decimal> Vbtc = new(StringComparer.Ordinal);
+            public bool Cut;
+        }
+
+        private static DueFirst DueToPayees(ReserveRecovery r)
+        {
+            var first = new DueFirst();
+            if (r.PayBefore is not long before) return first;
+            var (rows, chars) = (0, 0L);
+            foreach (var send in ReserveTransactions.GetReserveTransactionsDb()!.Find(DbQuery.Between(WaitingIndex, WaitingPlace(r.Reserve, 0, ""), WaitingPlace(r.Reserve, before, ""))))
+            {
+                if (++rows > MostDueRead || (chars += send.Data?.Length ?? 0) > MostDueDataRead) { first.Cut = true; break; }
+                if (send.FromAddress != r.Reserve || send.TransactionType == TransactionType.TX || TakesBack(r, send)) continue;
                 if (send.TransactionType != TransactionType.VBTC_V2_TRANSFER)
                 {
-                    if (LedgerIntegrityRules.DispatchedCall(send.Data).ContractUID is { } uid) contracts.Add(uid);
+                    if (LedgerIntegrityRules.DispatchedCall(send.Data).ContractUID is { } uid) first.Contracts.Add(uid);
                 }
-                else if (VbtcOf(send.Data) is ({ } vault, { } amount)) vbtc[vault] = vbtc.GetValueOrDefault(vault) + amount;
-            return (contracts, vbtc);
+                else if (VbtcOf(send.Data) is ({ } vault, { } amount)) first.Vbtc[vault] = first.Vbtc.GetValueOrDefault(vault) + amount;
+            }
+            return first;
         }
 
         private static (string? Vault, decimal? Amount) VbtcOf(string? data)

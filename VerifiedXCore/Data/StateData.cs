@@ -2617,11 +2617,12 @@ namespace VerifiedXCore.Data
         private static RecoveryItem PartItem(string part, RecoveryItem.Reasons reason = RecoveryItem.Reasons.Failed) =>
             RecoveryItem.Of(RecoveryItem.Kinds.Part, "", outcome: RecoveryItem.Outcomes.Stayed, reason: reason, name: part);
 
-        /// <summary>The domain names on a reserve: one can be handed to it, and nothing takes it off again.</summary>
-        internal static List<RecoveryItem> NamesOn(string reserve) =>
-            Adnr.GetAdnr()!.Find(DbQuery.EQ(nameof(Adnr.Address), reserve)).Where(n => n.Address == reserve).Select(n => n.Name)
-                .Concat(Bitcoin.Models.BitcoinAdnr.GetBitcoinAdnr()!.Find(DbQuery.EQ(nameof(Bitcoin.Models.BitcoinAdnr.RBXAddress), reserve)).Where(n => n.RBXAddress == reserve).Select(n => n.Name))
-                .Select(name => RecoveryItem.Of(RecoveryItem.Kinds.DomainName, name, outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.NeverMoves)).ToList();
+        /// <summary>The domain names on some reserves, by reserve, in one pass: one can be handed to a reserve, and nothing takes it off again.</summary>
+        internal static ILookup<string, RecoveryItem> NamesOn(IReadOnlyCollection<string> reserves) =>
+            Adnr.GetAdnr()!.FindAll().Select(n => (n.Address, n.Name))
+                .Concat(Bitcoin.Models.BitcoinAdnr.GetBitcoinAdnr()!.FindAll().Select(n => (Address: n.RBXAddress, n.Name)))
+                .Where(n => n.Address != null && reserves.Contains(n.Address))
+                .ToLookup(n => n.Address, n => RecoveryItem.Of(RecoveryItem.Kinds.DomainName, n.Name, outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.NeverMoves), StringComparer.Ordinal);
 
         /// <summary>A part of a recovery that did not happen: logged, shown to the owner (<paramref name="what"/>, without one the whole part), and the parts after it still run.</summary>
         private static void RecoverPartFailed(string reserve, string part, Exception ex, RecoveryItem? what = null)

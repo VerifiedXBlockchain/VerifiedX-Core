@@ -553,7 +553,7 @@ namespace VerifiedXCore.Controllers
         /// wallet and for every Recover() sent through it.
         /// </summary>
         /// <param name="hashOrAddress">The Recover()'s transaction hash, or the reserve's address for its latest one</param>
-        /// <param name="page">Optional: the page of what moved, from 1</param>
+        /// <param name="page">Optional: the page of the lists, from 1. Moved has 500 things a page; NotMoved 5,000 that stayed and 5,000 that went to their payees</param>
         /// <returns></returns>
         [HttpGet("GetRecoveryReceipt/{hashOrAddress}")]
         public async Task<string> GetRecoveryReceipt(string hashOrAddress, [FromQuery] int page = 1)

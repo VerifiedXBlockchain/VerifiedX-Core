@@ -1255,11 +1255,31 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Create Reserve Recover TX
+        /// <summary>A Recover() as this wallet makes it, with its fee, before the reserve's key signs it.</summary>
+        internal static Transaction UnsignedRecover(string reserve, string recovery, string sigScript, long signatureTime, RecoveryTokens? named, long nonce)
+        {
+            var tx = new Transaction
+            {
+                Timestamp = TimeUtil.GetTime(),
+                FromAddress = reserve,
+                ToAddress = "Reserve_Base",
+                Amount = 0.0M,
+                Fee = 0,
+                Nonce = nonce,
+                TransactionType = TransactionType.RESERVE,
+                UnlockTime = 0,
+                Data = named == null
+                    ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recovery, RecoverySigScript = sigScript, SignatureTime = signatureTime })
+                    : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recovery, RecoverySigScript = sigScript, SignatureTime = signatureTime, Tokens = new { named.Take, named.Leave } })
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            return tx;
+        }
+
         /// <param name="take">The reserve's tokens to bring first, and <paramref name="leave"/>, the recovery address's that may give way to them, when it is full; null for the wallet's choice (RecoveryTokens.Plan).</param>
         public static async Task<(Transaction?, string)> CreateReserveRecoverTx(ReserveAccount account, string password, string recoveryPhrase,
             IReadOnlyCollection<string>? take = null, IReadOnlyCollection<string>? leave = null)
         {
-            var txData = "";
             var timestamp = TimeUtil.GetTime();
             var key = GetPrivateKey(account.Address, password);
             var restoreCode = recoveryPhrase.ToStringFromBase64().Split("//");
@@ -1299,24 +1319,7 @@ namespace VerifiedXCore.Models
             BigInteger b1 = BigInteger.Parse(key, NumberStyles.AllowHexSpecifier);//converts hex private key into big int.
             PrivateKey privateKey = new PrivateKey("secp256k1", b1);
 
-            txData = named == null
-                ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime })
-                : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = recoveryAccount.Address, RecoverySigScript = sigScript, SignatureTime = currentTime, Tokens = new { named.Take, named.Leave } });
-
-            var tx = new Transaction
-            {
-                Timestamp = TimeUtil.GetTime(),
-                FromAddress = account.Address,
-                ToAddress = "Reserve_Base",
-                Amount = 0.0M,
-                Fee = 0,
-                Nonce = AccountStateTrei.GetNextNonce(account.Address),
-                TransactionType = TransactionType.RESERVE,
-                UnlockTime = 0,
-                Data = txData
-            };
-
-            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            var tx = UnsignedRecover(account.Address, recoveryAccount.Address, sigScript, currentTime, named, AccountStateTrei.GetNextNonce(account.Address));
 
             tx.Build();
 

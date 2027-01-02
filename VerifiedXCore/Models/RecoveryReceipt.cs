@@ -185,6 +185,8 @@ namespace VerifiedXCore.Models
         public string From { get => _from; set => _from = value ?? ""; }
         public string To { get => _to; set => _to = value ?? ""; }
         private string _blockHash = "", _from = "", _to = "";
+        /// <summary>How many documents its block's part has, this one with them: a missing one shows.</summary>
+        public int Documents { get; set; }
         public List<RecoveryItem> Items { get; set; } = new();
 
         internal static ILiteCollection<RecoveryReceiptPart> Rows(LiteDatabase? db = null) => (db ?? DbContext.DB_Reserve).GetCollection<RecoveryReceiptPart>(CollectionName);
@@ -203,7 +205,7 @@ namespace VerifiedXCore.Models
             Drop(receipt, height);
             Rows().InsertBulk(items.Chunk(ItemsADocument).DefaultIfEmpty(Array.Empty<RecoveryItem>()).Select((some, i) => new RecoveryReceiptPart
             {
-                Id = Key(receipt, height, i), Height = height, BlockHash = blockHash, From = from, To = to, Items = some.ToList(),
+                Id = Key(receipt, height, i), Height = height, BlockHash = blockHash, From = from, To = to, Documents = Math.Max(1, (items.Count + ItemsADocument - 1) / ItemsADocument), Items = some.ToList(),
             }));
         }
     }

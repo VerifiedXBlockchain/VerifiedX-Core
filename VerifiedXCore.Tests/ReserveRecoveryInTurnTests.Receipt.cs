@@ -44,7 +44,11 @@ namespace VerifiedXCore.Tests
         {
             var first = await Receipt(of);
             var all = first["NotMoved"]!.Concat(first["Moved"]!).Select(Short).ToList();
-            for (var page = 2; page <= (int)first["Pages"]!; page++) all.AddRange((await Receipt(of, page))["Moved"]!.Select(Short));
+            for (var page = 2; page <= (int)first["Pages"]!; page++)
+            {
+                var next = await Receipt(of, page);
+                all.AddRange(next["NotMoved"]!.Concat(next["Moved"]!).Select(Short));
+            }
             return all.OrderBy(i => i, StringComparer.Ordinal).ToList();
         }
 
@@ -279,6 +283,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { $"Contract|{kept}|0|Moved|", $"Vbtc|{vault}|0.4|Moved|" }, receipt["Moved"]!.Select(Short).Where(i => !i.StartsWith("Vfx|") && !i.StartsWith("Token|")).OrderBy(i => i, StringComparer.Ordinal));
         }
 
+        /// <summary>
+        /// However many payments are due first, a preview looks through so many of them and no more, and not before it comes to the
+        /// contracts; where there are more, it says that one of those it lists as moving may go to a payee.
+        /// </summary>
+        [Theory]
+        [InlineData(-1, false)]
+        [InlineData(0, true)]
+        public async Task ThePreview_LooksThroughSoManyDueTransfers_AndSaysWhenThereAreMore(int more, bool cut)
+        {
+            Globals.ReserveSettlementHeight = Rule;
+            _seed = () => Holding(Reserve, Recovery, 0, 2, 0, 1);
+            _seed();
+            await MineTo(Recovers - 1);
+            var nft = Uid((int)Contracts);
+            ReserveTransactions Waits(long due, string hash, TransactionType type, string? data) => new()
+            {
+                Id = Guid.NewGuid(), Hash = hash, FromAddress = Reserve, ToAddress = Payee, Amount = 0M, Height = 1, Nonce = 0, Data = data, Signature = "s",
+                ConfirmTimestamp = due, UnlockTime = due, TransactionType = type, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+            };
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            rows.InsertBulkSafe(Enumerable.Range(0, StateData.MostDueRead + more).Select(i => Waits(TimeOf(2), $"{i:x64}", TransactionType.TX, null)).ToList());
+            rows.InsertSafe(Waits(TimeOf(2) + 1, new string('f', 64), TransactionType.NFT_TX, $"[{{\"Function\":\"Transfer()\",\"ContractUID\":\"{nft}\",\"ToAddress\":\"{Payee}\"}}]"));
+
+            var (listed, warnings, from) = (new List<string>(), new List<(bool Contracts, string? Text)>(), (string?)null);
+            do
+            {
+                var page = await Preview(Reserve, from);
+                listed.AddRange(page["NotMoved"]!.Concat(page["Moved"]!).Select(Short));
+                warnings.Add((page["NotMoved"]!.Concat(page["Moved"]!).Any(i => (string?)i["Kind"] is "Contract" or "Vault"), (string?)page["Warning"]));
+                from = (string?)page["More"];
+            } while (from != null);
+            Assert.InRange(warnings.Count, 2, 20);
+            Assert.Null(warnings[0].Text);                                                                          // all of it payments: nothing there depends on it
+            Assert.Equal(cut, Assert.Single(warnings, w => w.Contracts).Text?.Contains("may go to the payee") == true);
+            Assert.Contains($"Contract|{nft}|0|{(cut ? "Moved" : "ToPayee")}|", listed);
+        }
+
         /// <summary>Two reserves recovered in one block, over several blocks and at once: each receipt has its own things, and looking changes nothing.</summary>
         [Theory]
         [InlineData(true)]
@@ -362,6 +403,16 @@ namespace VerifiedXCore.Tests
             Assert.Equal(1_500 + 120 + 100 + 8 + 2 + 1, previewed.Count);
             var left = Assert.Single(receipt["NotMoved"]!);
             Assert.Equal((due.Hash, "ToPayee"), ((string?)left["Id"], (string?)left["Outcome"]));
+
+            // Without either of the two documents the receipt does not pass for a whole one.
+            foreach (var document in RecoveryReceiptPart.Of(recover.Hash).ToList())
+            {
+                Assert.True(RecoveryReceiptPart.Rows().Delete(document.Id));
+                var holed = await Receipt(recover.Hash);
+                Assert.Equal(("Unknown", false, JTokenType.Null), ((string?)holed["Status"], (bool)holed["IsListComplete"]!, holed["VfxMoved"]!.Type));
+                RecoveryReceiptPart.Rows().Insert(document);
+                Assert.Equal("Complete", (string?)(await Receipt(recover.Hash))["Status"]);
+            }
         }
 
         /// <summary>An address that differs from the reserve's in letter case alone is another one: it is not this wallet's, and has no receipt of the reserve's.</summary>
