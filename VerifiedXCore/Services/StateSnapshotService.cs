@@ -293,13 +293,10 @@ namespace VerifiedXCore.Services
                     col.Upsert(slot);
                 }
                 DropDeletionRecordsAbove(height);
+                TryCheckpoint();
             }
         }
 
-        /// <summary>
-        /// Drops the deletion records above <paramref name="height"/>. Called with the stored tip at startup too: no deletion
-        /// happens above the tip, so any record there is left from a rollback that did not finish dropping it.
-        /// </summary>
         /// <summary>
         /// On the first start of a build whose snapshot format is newer than a valid slot's: invalidates every slot (each is
         /// rebuilt by a full copy anyway) and drops every deletion record. Records written before this build may be left
@@ -314,11 +311,15 @@ namespace VerifiedXCore.Services
             LogUtility.Log("[Snapshot] Slots from an older snapshot format were invalidated and their deletion records dropped; the next cycles rebuild them.", "StateSnapshotService");
         }
 
+        /// <summary>
+        /// Drops the deletion records above <paramref name="height"/>. Called with the stored tip at startup too: no deletion
+        /// happens above the tip, so any record there is left from a rollback that did not finish dropping it. The block lock is
+        /// held there from the read of the tip on: a block applied in between would lose the records it made.
+        /// </summary>
         public static void DropDeletionRecordsAbove(long height)
         {
             StateTombstone.GetTombstones()?.DeleteMany(x => x.Height > height);
             ReserveStatusChange.GetChanges()?.DeleteMany(x => x.Height > height);
-            TryCheckpoint();
         }
 
         // ── Snapshot creation ───────────────────────────────────────────────────────────────
@@ -1593,7 +1594,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static void TryCheckpoint()
+        internal static void TryCheckpoint()
         {
             try { DbContext.DB_Snapshot?.Checkpoint(); } catch { }
         }
