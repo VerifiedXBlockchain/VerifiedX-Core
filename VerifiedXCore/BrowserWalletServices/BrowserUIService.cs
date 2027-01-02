@@ -1062,7 +1062,7 @@ function loadVBTC(){
   if(!selAddr)return;
   var addr=selAddr;
   el('vbtc-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading vBTC...</div>';
-  fetchVBTC(addr).then(function(contracts){if(addr===selAddr)renderVBTC(contracts);})
+  fetchVBTC(addr).then(function(contracts){if(addr===selAddr){renderVBTC(contracts);vbtcReportsAgain(contracts,addr,0);}})
     .catch(function(){if(addr===selAddr)el('vbtc-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load vBTC</div></div>';});
 }
 
@@ -1088,6 +1088,7 @@ function renderVBTC(contracts){
       '<div class=""vbtc-row""><span class=""k"">BTC Deposit</span><span class=""v"">'+esc(c.depositAddress||'N/A')+'</span></div>'+
       (c.attested?'<div class=""vbtc-row""><span class=""k"">Bitcoin</span><span class=""v"">recorded on chain</span></div>':'')+
       (c.vaultNote?'<div class=""vbtc-row""><span class=""k"">Notice</span><span class=""v org"">'+esc(c.vaultNote)+'</span></div>':'')+
+      '<div data-reports=""'+esc(c.scUID||'')+'"">'+vbtcReports(c.bitcoinReporting)+'</div>'+
       (c.attested?'':'<div class=""vbtc-row""><span class=""k"">Withdrawal Status</span><span class=""badge '+statusCls+'"">'+esc(c.withdrawalStatus)+'</span></div>')+
       (!c.attested&&c.activeWithdrawalAmount?'<div class=""vbtc-row""><span class=""k"">Pending Withdrawal</span><span class=""v org"">'+Number(c.activeWithdrawalAmount)+' BTC &rarr; '+esc(c.activeWithdrawalDest||'')+'</span></div>':'')+
       vbtcOpenWithdrawals(c)+
@@ -1100,6 +1101,37 @@ function renderVBTC(contracts){
   loadBridgeHistory();
   startBridgePoll();
   el('burn-instructions').style.display='block';
+}
+
+/* ---- How far the chain's Bitcoin reports go, and how far Bitcoin is as this node last heard: its own view, so it says where from and how long ago ---- */
+function vbtcReports(r){
+  if(!r)return '';
+  function row(k,v,cls){return '<div class=""vbtc-row""><span class=""k"">'+k+'</span><span class=""v'+(cls||'')+'"">'+v+'</span></div>';}
+  var age=r.lastReportAgeHours==null?'':r.lastReportAgeHours<1?', less than an hour ago':', '+Number(r.lastReportAgeHours)+' h ago';
+  var out=row('Last verified Bitcoin block','#'+Number(r.lastVerifiedBitcoinHeight)+age)+
+    row('Bitcoin now',r.bitcoinHeight==null?'not known to this node':'#'+Number(r.bitcoinHeight)+' &middot; '+esc(r.bitcoinSource)+', '+Math.round(Number(r.bitcoinHeightAgeSeconds)/60)+' min ago');
+  if(r.warning)out+=row('Bitcoin reports',esc(r.warning),' org');
+  else if(r.status==='Checking')out+=row('Bitcoin reports','Looking up this vault on Bitcoin...');
+  (r.waitingTransactions||[]).forEach(function(w){out+=row('Waiting: '+esc(w.kind),'<span title=""'+esc(w.bitcoinTxid)+'"">'+esc(shn(w.bitcoinTxid,16))+'</span> in block #'+Number(w.bitcoinBlockHeight),' org');});
+  if(r.moreWaiting)out+=row('Waiting','and more',' org');
+  return out;
+}
+/* A vault's transactions are looked up after it is first asked for, and reports and servers come back: these rows alone are filled in again until no vault has anything to say. */
+var _reportsTimer=null;
+function vbtcReportsAgain(contracts,addr,times){
+  clearTimeout(_reportsTimer);
+  var open=(contracts||[]).map(function(c){return c.bitcoinReporting?c.bitcoinReporting.status:'NoDelaySeen';}).filter(function(s){return s!=='NoDelaySeen';});
+  if(!open.length)return;
+  _reportsTimer=setTimeout(function(){
+    if(addr!==selAddr)return;
+    fetchVBTC(addr).then(function(now){
+      if(addr!==selAddr)return;
+      document.querySelectorAll('[data-reports]').forEach(function(d){
+        now.forEach(function(c){if(c.scUID===d.getAttribute('data-reports'))d.innerHTML=vbtcReports(c.bitcoinReporting);});
+      });
+      vbtcReportsAgain(now,addr,times+1);
+    }).catch(function(){if(addr===selAddr)vbtcReportsAgain(contracts,addr,times+1);});
+  },times<8&&open.indexOf('Checking')>=0?4000:30000);
 }
 
 /* ---- Withdrawals on a vault the chain watches: listed with their Bitcoin transaction; the vault signers pay them ---- */

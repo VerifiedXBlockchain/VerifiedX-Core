@@ -84,6 +84,7 @@ namespace VerifiedXCore.Models
         {
             LastModifiedHeight = StateWriteContext.WriteHeight;
             Rows().Upsert(this);
+            RecoveryReceipts.CameTo(this);
         }
 
         /// <summary>Whether a block above <paramref name="height"/> moved a part of any recovery.</summary>

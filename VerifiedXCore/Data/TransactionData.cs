@@ -603,6 +603,8 @@ namespace VerifiedXCore.Data
         {
             bool taken;
             using (VerifiedXCore.Services.NodeShutdown.BeginSend())
+            {
+                var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(transaction);
                 taken = await OwnReserveSend(transaction.FromAddress, async () =>
                 {
                     if (!await AddToPool(transaction)) return false;
@@ -614,6 +616,8 @@ namespace VerifiedXCore.Data
                     });
                     return true;
                 });
+                if (taken) VerifiedXCore.Services.RecoveryReceipts.Sent(transaction, nonceBefore);
+            }
             return taken ? await RelayOwnRecover(transaction) : "this node's mempool did not take it";
         }
 
@@ -2966,8 +2970,14 @@ namespace VerifiedXCore.Data
                 // Submitted again while it waits or once it is mined, perhaps signed anew, it is sent already, and answered so
                 // whatever the rules would say of it now: its own payment may have left its sender less than it takes. Asked again
                 // when it is refused: it may have come in, or been mined, while it was judged.
-                if (WasSubmitted(tx)) return (null, false);
+                var nonceBefore = VerifiedXCore.Services.RecoveryReceipts.NonceBefore(tx);
+                if (WasSubmitted(tx))
+                {
+                    if (!Globals.MemBlocks.ContainsKey(tx.Hash)) VerifiedXCore.Services.RecoveryReceipts.Sent(tx, nonceBefore); // it came from a peer before: followed from here on all the same
+                    return (null, false);
+                }
                 var answer = await JudgeAndAdmit(tx, verified);
+                if (answer.Added) VerifiedXCore.Services.RecoveryReceipts.Sent(tx, nonceBefore);
                 return answer.Refused != null && WasSubmitted(tx) ? (null, false) : answer;
             }
             catch (Exception) when (WasSubmitted(tx)) { return (null, false); } // nor does a fault on the way make it unsent

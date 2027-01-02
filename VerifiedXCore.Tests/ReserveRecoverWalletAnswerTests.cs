@@ -182,6 +182,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { hash }, TransactionData.GetPool().Find(x => x.FromAddress == _address).Select(x => x.Hash).ToArray());
         }
 
+        /// <summary>It is sent, not done: the answer says so, and what stays on the reserve as things stand; its receipt is there from then on.</summary>
+        [Fact]
+        public async Task ARecoverThatWasSent_IsSaidToBeInNoBlockYet_WithWhatWouldStay()
+        {
+            await ConnectPeer();
+            var priorHeights = (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight);
+            (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight) = (Gate, Gate);
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                var row = accounts.FindOne(x => x.Key == _address);
+                row.TokenAccounts = new() { TokenAccount.CreateTokenAccount("token:1", "T", "T", 5M, 0, 0) };
+                accounts.UpdateSafe(row);
+                accounts.InsertSafe(new AccountStateTrei { Key = row.RecoveryAccount, TokenAccounts = Enumerable.Range(0, LedgerIntegrityRules.MaxTokenAccounts).Select(i => TokenAccount.CreateTokenAccount($"dust:{i}", "D", "D", 1M, 0, 0)).ToList() });
+
+                var answer = await Endpoint();
+
+                Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+                Assert.StartsWith($"The Recover() was sent and is not in a block yet. TX ID: {answer["Hash"]}. ", (string?)answer["Message"]);
+                Assert.DoesNotContain("Success", (string?)answer["Message"]);
+                var stays = Assert.Single(answer["ExpectedToStay"]!);
+                Assert.Equal(("token:1", 5M, "Stayed", "RecoveryAddressFull"), ((string?)stays["Id"], (decimal)stays["Amount"]!, (string?)stays["Outcome"], (string?)stays["Reason"]));
+                foreach (var by in new[] { (string)answer["Hash"]!, _address })
+                    Assert.Equal("NotInBlock", (string?)JObject.Parse(await new RSV1Controller().GetRecoveryReceipt(by))["Status"]);
+            }
+            finally { (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight) = priorHeights; }
+        }
+
+        /// <summary>Where a token stops the whole recovery, the answer says so and what to do.</summary>
+        [Fact]
+        public async Task ARecoverThatATokenWillStop_IsSent_AndTheAnswerWarns()
+        {
+            await ConnectPeer();
+            var priorHeights = (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight, Globals.RecoveryOverflowStaysHeight);
+            (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight, Globals.RecoveryOverflowStaysHeight) = (Gate, Gate, long.MaxValue);
+            try
+            {
+                var accounts = StateData.GetAccountStateTrei();
+                var row = accounts.FindOne(x => x.Key == _address);
+                row.TokenAccounts = new() { TokenAccount.CreateTokenAccount("big:1", "T", "T", 5M, 0, 0) };
+                accounts.UpdateSafe(row);
+                accounts.InsertSafe(new AccountStateTrei { Key = row.RecoveryAccount, TokenAccounts = new() { TokenAccount.CreateTokenAccount("big:1", "T", "T", decimal.MaxValue, 0, 0) } });
+                var answer = await Endpoint();
+                Assert.True((bool)answer["Success"]!, (string?)answer["Message"]);
+                Assert.Contains("the rest stays on the reserve. Send some of that token on from the recovery address first.", (string?)answer["Message"]);
+                Assert.Equal(new[] { "SumTooLarge", "Stopped" }, answer["ExpectedToStay"]!.Select(i => (string?)i["Reason"]).OrderBy(r => r == "Stopped"));
+            }
+            finally { (Globals.PathAuditRulesHeight, Globals.CsReportV3RulesHeight, Globals.RecoveryOverflowStaysHeight) = priorHeights; }
+        }
+
         [Fact]
         public async Task TheOnlyPeerRefusesTheRecover_TheEndpointSaysSo()
         {

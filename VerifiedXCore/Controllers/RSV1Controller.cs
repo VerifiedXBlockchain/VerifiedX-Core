@@ -490,13 +490,23 @@ namespace VerifiedXCore.Controllers
                 if (account == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Account cannot be null." });
 
+                var expected = await RecoveryReceipts.ExpectedToStay(address, Ids(take), Ids(leave));
                 var result = await ReserveAccount.CreateReserveRecoverTx(account, password, recoveryPhrase, Ids(take), Ids(leave));
-                static string[]? Ids(string? list) => string.IsNullOrWhiteSpace(list) ? null : list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
                 if (result.Item1 == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"{result.Item2}" });
 
-                output = JsonConvert.SerializeObject(new { Success = true, Message = $"Success! TX ID: {result.Item1.Hash}", result.Item1.Hash });
+                output = JsonConvert.SerializeObject(new
+                {
+                    Success = true,
+                    Message = $"The Recover() was sent and is not in a block yet. TX ID: {result.Item1.Hash}. "
+                        + (expected == null ? "This node could not tell beforehand whether anything stays on the reserve. "
+                            : expected.Value.Warning is { } warning ? warning + " "
+                            : expected.Value.Stays.Count > 0 ? $"As things stand, {expected.Value.Stays.Count} thing(s) will be on the reserve after it: see ExpectedToStay. " : "")
+                        + "Its receipt (GetRecoveryReceipt) says what moved and when it is complete.",
+                    result.Item1.Hash,
+                    ExpectedToStay = expected?.Stays.Select(RecoveryReceipts.Show).ToList(),
+                });
             }
             catch (Exception ex)
             {
@@ -504,6 +514,65 @@ namespace VerifiedXCore.Controllers
             }
 
             return output;
+        }
+
+        private static string[]? Ids(string? list) => string.IsNullOrWhiteSpace(list) ? null : list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        private static string Busy => JsonConvert.SerializeObject(new { Success = false, Message = "This node is applying blocks right now. Ask again in a moment." });
+
+        /// <summary>
+        /// What a Recover() of a reserve would move in the next block, what would stay and why. Takes the address alone: for any reserve on the
+        /// chain, without a key, and nothing is sent.
+        /// </summary>
+        /// <param name="address">The reserve's address</param>
+        /// <param name="take">Optional: as in RecoverReserveAccountTx</param>
+        /// <param name="leave">Optional: as in RecoverReserveAccountTx</param>
+        /// <param name="from">Optional: where the list goes on, the More of the answer before</param>
+        /// <returns></returns>
+        [HttpGet("GetRecoveryPreview/{address}")]
+        public async Task<string> GetRecoveryPreview(string address, [FromQuery] string? take = null, [FromQuery] string? leave = null, [FromQuery] string? from = null)
+        {
+            try
+            {
+                if (!address.StartsWith("xRBX", StringComparison.Ordinal))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "A reserve account's address starts with xRBX." });
+                if (!string.IsNullOrEmpty(from) && !StateData.IsPreviewPlace(address, from))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "from is the More of an earlier answer about this reserve." });
+                var none = new object();
+                var answer = await RecoveryReceipts.Steady(() => StateData.PreviewRecovery(address, Ids(take), Ids(leave), from) is { } preview ? RecoveryReceipts.View(address, preview, whole: string.IsNullOrEmpty(from) && preview.More == null) : none);
+                return answer == null ? Busy
+                    : ReferenceEquals(answer, none) ? JsonConvert.SerializeObject(new { Success = false, Message = "The chain knows no reserve account with this address." })
+                    : JsonConvert.SerializeObject(answer);
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Unknown Error. Error: {ApiErrorText.For(ex)}" });
+            }
+        }
+
+        /// <summary>
+        /// What the blocks did of a Recover(): what moved, what stayed and why, and how far it is. Kept by this node for the reserves of its
+        /// wallet and for every Recover() sent through it.
+        /// </summary>
+        /// <param name="hashOrAddress">The Recover()'s transaction hash, or the reserve's address for its latest one</param>
+        /// <param name="page">Optional: the page of the lists, from 1. Moved has 500 things a page; NotMoved 5,000 that stayed and 5,000 that went to their payees</param>
+        /// <returns></returns>
+        [HttpGet("GetRecoveryReceipt/{hashOrAddress}")]
+        public async Task<string> GetRecoveryReceipt(string hashOrAddress, [FromQuery] int page = 1)
+        {
+            try
+            {
+                var none = new object();
+                var answer = await RecoveryReceipts.Steady(() => RecoveryReceipts.Find(hashOrAddress, Math.Max(1, page)) ?? none);
+                return answer == null ? Busy
+                    : ReferenceEquals(answer, none) ? JsonConvert.SerializeObject(new { Success = false, Status = nameof(RecoveryReceipts.Statuses.Unknown),
+                        Message = "This node has no record of such a Recover(). It keeps those of its wallet's reserves and those sent through it. By the reserve's address it also says whether a recovery goes on." })
+                    : JsonConvert.SerializeObject(answer);
+            }
+            catch (Exception ex)
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Unknown Error. Error: {ApiErrorText.For(ex)}" });
+            }
         }
 
         /// <summary>

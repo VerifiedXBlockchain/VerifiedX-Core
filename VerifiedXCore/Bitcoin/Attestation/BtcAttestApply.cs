@@ -410,6 +410,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             BtcAttestStore.SaveMeta(meta, db);
+            if (db == null && (outcome.QuietThroughHeight > 0 || outcome.AdvancesEventsThrough)) BtcReportDelay.NoteCovered(meta.EventsThroughHeight, vfxHeight);
             BtcReportOutage.OnReportMined(vfxHeight, db); // a report reached its quorum: the stalled ones say nothing any more
             // The coins have moved: settle what Bitcoin now shows, void what can no longer confirm, pin what was waiting.
             BtcSignerAttendance.OnMined(report, outcome.ReportHash!, vfxHeight, db);

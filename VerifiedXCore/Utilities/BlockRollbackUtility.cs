@@ -497,6 +497,7 @@ namespace VerifiedXCore.Utilities
             var deleted = blocks.DeleteManySafe(x => x.Height > targetHeight);
             if (blocks.Exists(DbQuery.GT(nameof(Block.Height), targetHeight)))
                 throw new InvalidOperationException($"Blocks remain above the rollback target {targetHeight}.");
+            RecoveryReceipts.ForgetAbove(targetHeight);
             DbContext.DB.Checkpoint();
             return deleted;
         }
