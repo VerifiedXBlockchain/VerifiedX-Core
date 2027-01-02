@@ -194,7 +194,7 @@ namespace VerifiedXCore.Tests
             {
                 VerifiedXCore.Models.HDWallet.HDWalletData.GetHDWalletData().Insert(new VerifiedXCore.Models.HDWallet { Nonce = 0, Path = "m/0'/0'", WalletSeed = "00" });
                 Globals.HDWallet = false;
-                var result = await new VerifiedXCore.Controllers.V1Controller().GetEncryptWallet(WalletPw);
+                var result = await new VerifiedXCore.Controllers.V1Controller().GetEncryptWallet(new() { Password = WalletPw });
                 Assert.Contains("HD wallet cannot be encrypted", result);
                 Assert.False(Globals.IsWalletEncrypted);
             }

@@ -243,6 +243,7 @@ namespace VerifiedXCore.Tests
             var vault = Vault(uid);
             using var electrum = new ElectrumCertificateTests.TlsServer("localhost", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"a\",\"1.4\"]}\n");
             var servers = Globals.ClientSettings;
+            var from = "10.1.0.1";
             var (host, path, json, answer) = (api, "/scapi/SCV1/GetSmartContractData/" + uid, (string?)null, $"\"SmartContractUID\":\"{uid}\"");
             switch (what)
             {
@@ -270,11 +271,11 @@ namespace VerifiedXCore.Tests
                     break;
                 case "a wallet's restore":
                     Stored(uid: uid);
-                    (path, answer) = ("/api/V1/ImportPrivateKey/" + KeyOf(Casters[0]), Casters[0].Address);
+                    (path, json, from, answer) = ("/api/V1/ImportPrivateKey", JsonConvert.SerializeObject(new { PrivateKey = KeyOf(Casters[0]) }), "127.0.0.1", Casters[0].Address);
                     break;
                 case "a wallet's restore of what it holds":
                     Stored(uid: uid, holder: Casters[1].Address);
-                    (path, answer) = ("/api/V1/ImportPrivateKey/" + KeyOf(Casters[1]), Casters[1].Address);
+                    (path, json, from, answer) = ("/api/V1/ImportPrivateKey", JsonConvert.SerializeObject(new { PrivateKey = KeyOf(Casters[1]) }), "127.0.0.1", Casters[1].Address);
                     break;
                 case "an evolution":
                     Stored(Body(uid, new() { new() { FeatureName = FeatureName.Evolving, FeatureFeatures = JArray.FromObject(new[] { new EvolvingFeature { EvolutionState = 1, Name = "one", Description = "first" }, new EvolvingFeature { EvolutionState = 2, Name = "two", Description = "second" } }) } }), uid);
@@ -301,7 +302,7 @@ namespace VerifiedXCore.Tests
             var held = await TakeEveryPlace(api);
             _read.Clear();
 
-            var asked = Ask(host, path, json);
+            var asked = Ask(host, path, json, from);
             await Until(() => Now.Waiting == 1 || asked.IsCompleted, "the read waits");
             Globals.ClientSettings = servers;
             await Task.Delay(what == "a contract taken from the network" ? 2_500 : 200); // that one's time to answer in begins with its place
@@ -753,7 +754,7 @@ namespace VerifiedXCore.Tests
             ContractRequestReads.MostInside = ContractRequestReads.MostAtDoor = 0;
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await AskFor(api, Stored())).Status);
             Assert.Equal(HttpStatusCode.OK, (await Ask(api, "/api/V1/GetNewAddress")).Status);
-            Assert.Equal(HttpStatusCode.OK, (await Ask(api, $"/api/V1/CreateSignatureFromPrivateKey/{KeyOf(Casters[0])}/a%20text")).Status);
+            Assert.Equal(HttpStatusCode.OK, (await Ask(api, "/api/V1/CreateSignatureFromPrivateKey", JsonConvert.SerializeObject(new { PrivateKey = KeyOf(Casters[0]), Message = "a text" }), "127.0.0.1")).Status);
             Globals.HDWallet = true;
             try { Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Ask(api, "/api/V1/GetNewAddress")).Status); }
             finally { Globals.HDWallet = hd; }

@@ -23,7 +23,6 @@ namespace VerifiedXCore.Bitcoin.Controllers
 {
     [ActionFilterController]
     [Route("btcapi/[controller]")]
-    [Route("btcapi/[controller]/{somePassword?}")]
     [ApiController]
     public class BTCV2Controller : ControllerBase
     {
@@ -72,13 +71,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// Imports Address from Key
         /// </summary>
         /// <returns></returns>
-        [HttpGet("ImportPrivateKey/{privateKey}/{addressFormat?}")]
-        public async Task<string> ImportPrivateKey(string privateKey, Bitcoin.BitcoinAddressFormat? addressFormat = Bitcoin.BitcoinAddressFormat.Segwit)
+        [HttpPost("ImportPrivateKey")]
+        [ThisMachineOnly]
+        public async Task<string> ImportPrivateKey([FromBody] ImportBitcoinKeyRequest request)
         {
-            if (privateKey == null)
-            {
-                return JsonConvert.SerializeObject(new { Success = false, Message = $"Key cannot be null." }); ;
-            }
+            var (privateKey, addressFormat) = (request.PrivateKey, request.AddressFormat);
             if (privateKey?.Length < 50)
             {
                 return JsonConvert.SerializeObject(new { Success = false, Message = $"Incorrect key format. Please try again." }); ;
@@ -87,10 +84,18 @@ namespace VerifiedXCore.Bitcoin.Controllers
             ScriptPubKeyType scriptPubKeyType = addressFormat == Bitcoin.BitcoinAddressFormat.SegwitP2SH ? NBitcoin.ScriptPubKeyType.SegwitP2SH :
                 addressFormat == Bitcoin.BitcoinAddressFormat.Segwit ? NBitcoin.ScriptPubKeyType.Segwit : NBitcoin.ScriptPubKeyType.TaprootBIP86;
 
-            //hex key
-            var stored = privateKey?.Length > 58
-                ? BitcoinAccount.ImportPrivateKey(privateKey, scriptPubKeyType)
-                : BitcoinAccount.ImportPrivateKeyWIF(privateKey, scriptPubKeyType);
+            bool stored;
+            try
+            {
+                //hex key
+                stored = privateKey.Length > 58
+                    ? BitcoinAccount.ImportPrivateKey(privateKey, scriptPubKeyType)
+                    : BitcoinAccount.ImportPrivateKeyWIF(privateKey, scriptPubKeyType);
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentException or OverflowException) // text that is no key, or one of another network
+            {
+                return JsonConvert.SerializeObject(new { Success = false, Message = $"Incorrect key format. Please try again." });
+            }
             if (!stored)
                 return JsonConvert.SerializeObject(new { Success = false, Message = "The key was not imported (already present, or the wallet is encrypted and locked)." });
 

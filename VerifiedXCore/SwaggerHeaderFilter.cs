@@ -11,13 +11,23 @@ namespace VerifiedXCore
             if (operation.Parameters == null)
                 operation.Parameters = new List<OpenApiParameter>();
 
-            operation.Parameters.Add(new OpenApiParameter
-            {
-                Name = "apitoken",
-                In = ParameterLocation.Header,
-                Description = "Authenticate API Token",
-                Required = false,
-            });
+            if (Globals.APIToken?.Length > 0)
+                operation.Parameters.Add(new OpenApiParameter
+                {
+                    Name = "apitoken",
+                    In = ParameterLocation.Header,
+                    Description = "Authenticate API Token",
+                    Required = false,
+                });
+
+            if (Globals.AlwaysRequireAPIPassword)
+                operation.Parameters.Add(new OpenApiParameter
+                {
+                    Name = Controllers.ActionFilterController.ApiPasswordHeader,
+                    In = ParameterLocation.Header,
+                    Description = "API password",
+                    Required = false,
+                });
 
         }
     }

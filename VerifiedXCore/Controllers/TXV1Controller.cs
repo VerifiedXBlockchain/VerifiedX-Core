@@ -17,7 +17,6 @@ namespace VerifiedXCore.Controllers
 {
     [ActionFilterController]
     [Route("txapi/[controller]")]
-    [Route("txapi/[controller]/{somePassword?}")]
     [ApiController]
     public class TXV1Controller : ControllerBase
     {

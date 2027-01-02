@@ -329,8 +329,11 @@ namespace VerifiedXCore.Tests
             full.TokenAccounts!.Single(t => t.SmartContractUID == Dust(6)).LockedBalance = 1M;
             StateData.GetAccountStateTrei().UpdateSafe(full);
 
-            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password,
-                ownersChoice ? "a1:1, a2:1" : null, ownersChoice ? $"{Dust(6)},{Dust(7)},{Dust(8)}" : null));
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(new()
+            {
+                RestoreCode = info.RestoreCode, Address = info.Address, Password = password,
+                Take = ownersChoice ? "a1:1, a2:1" : null, Leave = ownersChoice ? $"{Dust(6)},{Dust(7)},{Dust(8)}" : null,
+            }));
             BuiltWithNoPeer(answer);
             var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
             var named = JObject.Parse(tx.Data)["Tokens"]!;
@@ -361,7 +364,7 @@ namespace VerifiedXCore.Tests
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = info.Address, Balance = 50M, Nonce = 0, RecoveryAccount = info.RecoveryAddress });
             Fill(LedgerIntegrityRules.MaxTokenAccounts - 2, info.Address, info.RecoveryAddress, tokens);
 
-            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(info.RestoreCode, info.Address, password, take));
+            var answer = JObject.Parse(await new VerifiedXCore.Controllers.RSV1Controller().RecoverReserveAccountTx(new() { RestoreCode = info.RestoreCode, Address = info.Address, Password = password, Take = take }));
             BuiltWithNoPeer(answer);
             var tx = TransactionData.GetPool().FindOne(t => t.TransactionType == TransactionType.RESERVE);
             Assert.Empty((JArray)JObject.Parse(tx.Data)["Tokens"]!["Leave"]!);
