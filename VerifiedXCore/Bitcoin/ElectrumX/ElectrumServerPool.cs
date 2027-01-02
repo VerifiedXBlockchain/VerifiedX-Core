@@ -239,6 +239,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 return;
             }
 
+            var askedAt = RunningTime.UtcNow;
             var tips = await Task.WhenAll(servers.Select(async s =>
             {
                 var (ok, tip) = await AttemptAsync(s, c => c.GetTip());
@@ -252,6 +253,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 foreach (var (s, tip) in tips)
                     s.TipHeight = tip?.Height;
                 ApplyTipLag(servers, highestIsShown);
+                NoteLastTip(tips, highestIsShown, askedAt);
             }
 
             if (servers.Any(s => s.FailCount == 0 && s.LastSuccessUtc != null))
@@ -263,6 +265,26 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 Globals.ElectrumXConnected = false;
             }
+        }
+
+        /// <summary>Bitcoin's last block as a server named it: its height, the time in its header (null when it gave none), and when the server was asked (<see cref="RunningTime"/>).</summary>
+        public sealed record NamedTip(string Server, long Height, long? BlockTime, DateTime AtUtc);
+
+        /// <summary>
+        /// Bitcoin's last block by the last probe a server answered, for whoever shows how far Bitcoin is and does not wait for a server. Null before the first.
+        /// </summary>
+        public static NamedTip? LastTip { get; internal set; }
+
+        /// <summary>
+        /// Of the servers in step, the second-highest's last block, so one that claims a false height does not decide; the highest's when it shows its blocks
+        /// or no other answered. What an earlier probe found stays when none answers.
+        /// </summary>
+        private static void NoteLastTip(IEnumerable<(ClientSettings Server, BlockchainHeadersSubscribeResult? Tip)> tips, bool highestIsShown, DateTime askedAtUtc)
+        {
+            var inStep = tips.Where(t => t.Tip != null && !t.Server.IsLagging).OrderByDescending(t => t.Tip!.Height).ToList();
+            if (inStep.Count == 0) return;
+            var (server, tip) = inStep[inStep.Count > 1 && !highestIsShown ? 1 : 0];
+            LastTip = new NamedTip(server.Label, tip!.Height, BtcHeader.TryParse(tip.BlockHeader, out var header) ? header!.Time : null, askedAtUtc);
         }
 
         /// <summary>

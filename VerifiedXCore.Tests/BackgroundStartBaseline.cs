@@ -10,6 +10,7 @@ namespace VerifiedXCore.Tests
             ["Arbiter/ArbiterServer.cs"] = 1,
             ["Beacon/BeaconServer.cs"] = 1,
             ["Beacon/BeaconServerFast.cs"] = 1,
+            ["Bitcoin/Attestation/VaultAddressLookups.cs"] = 1,
             ["Bitcoin/BitcoinCommand.cs"] = 1,
             ["Bitcoin/Controllers/VBTCController.cs"] = 3,
             ["Bitcoin/ElectrumX/ElectrumServerPool.cs"] = 1,

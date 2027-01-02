@@ -6,12 +6,14 @@ using System.Reflection;
 using System.Threading.Tasks;
 using NBitcoin;
 using NBitcoin.DataEncoders;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Utilities;
 using Xunit;
+using BtcTx = NBitcoin.Transaction;
 using static VerifiedXCore.Bitcoin.Services.CompletedWithdrawalConfirmation;
 
 namespace VerifiedXCore.Tests
@@ -65,6 +67,62 @@ namespace VerifiedXCore.Tests
         {
             await ElectrumServerPool.ProbeAllAsync();
             for (var i = 0; i < servers.Length; i++) servers[i].Settings.LastLatencyMs = 1_000 * i;
+        }
+
+        /// <summary>
+        /// The last block kept for the wallet to show is one that two servers reach: one that alone claims a later block does not decide, and one that is behind is left out. Of a
+        /// single server its own is kept, with its name, its header's time and when it was asked; and it stays, with that time, when none answers.
+        /// </summary>
+        [Fact]
+        public async Task TheLastBlockKept_IsOneThatServersInStepName()
+        {
+            using var heard = new HeardOfBitcoin();
+            _server.Tip = 1_000;
+            using var ahead = new BitcoinServer { Tip = 1_002 };
+            using var behind = new BitcoinServer { Tip = 950 };
+            var before = VerifiedXCore.Utilities.RunningTime.UtcNow;
+            Use(ahead, _server, behind);
+            await Probe(ahead, _server, behind);
+            var tip = ElectrumServerPool.LastTip!;
+            Assert.Equal((_server.Settings.Label, 1_000L), (tip.Server, tip.Height));
+            Assert.InRange(tip.AtUtc, before, VerifiedXCore.Utilities.RunningTime.UtcNow);
+
+            Use(_server);
+            await Probe(_server);
+            tip = ElectrumServerPool.LastTip!;
+            Assert.Equal((1_000L, (long?)TimeOf(Header(1_000))), (tip.Height, tip.BlockTime));
+
+            _server.FailsOnce = "blockchain.headers.subscribe";
+            await Probe(_server);
+            Assert.Same(tip, ElectrumServerPool.LastTip);
+
+            // What waits at an address, as the servers themselves list it: a coin given to it, and a payment out of it that left nothing there.
+            await Probe(_server);
+            var address = Vault.ToString();
+            BtcTx Paying(long sats)
+            {
+                var tx = Net.CreateTransaction();
+                tx.Inputs.Add(new OutPoint(new uint256(RandomUtils.GetBytes(32)), 0));
+                tx.Outputs.Add(Money.Satoshis(sats), Vault);
+                return tx;
+            }
+            var (given, spent) = (Paying(50_000), Paying(60_000));
+            var payment = Net.CreateTransaction();
+            payment.Inputs.Add(new OutPoint(spent.GetHash(), 0));
+            payment.Outputs.Add(Money.Satoshis(59_000), Dest);
+            _server.Add(spent, 100);
+            _server.Add(given, 50);
+            _server.Add(payment, 40);
+            _server.Add(Paying(70_000), 2); // not as deep as a report takes
+            heard.AskTheServers();
+            VaultAddressLookups.Of(address, 930, out var unanswered);
+            await HeardOfBitcoin.Idle();
+            var listed = VaultAddressLookups.Of(address, 930, out unanswered)!;
+            Assert.False(unanswered);
+            Assert.Equal(new[] { (951, given.GetHash().ToString(), true), (961, payment.GetHash().ToString(), false) }, listed.Transactions);
+            Assert.Equal(1_000 - VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.Depth, listed.Through);
+
+            static uint TimeOf(string header) => VerifiedXCore.Bitcoin.Attestation.BtcHeader.TryParse(header, out var read) ? read!.Time : 0;
         }
 
         private static readonly OwnerDepositCheck Left = new(OwnerDepositStatus.Checked, 0.9M);

@@ -3605,6 +3605,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     WithdrawalRequestHash = withdrawalRequestHash,
                     RequestorAddress = rows[0].RequestorAddress,
                     IsMultiContract = rows.Count > 1,
+                    BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Withdrawal(rows.Select(r => r.SmartContractUID), withdrawalRequestHash),
                     TotalAmount = rows.Sum(r => r.Amount),
                     ShareCount = rows.Count,
                     CompletedCount = rows.Count(r => r.IsCompleted),
@@ -5104,6 +5105,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                                 SmartContractUID = scUID,
                                 Vault = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID),
                                 Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID),
+                                BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Vault(scUID),
                                 Contract = new
                                 {
                                     SmartContractUID = scUID,
@@ -5152,6 +5154,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     SmartContractUID = scUID,
                     Vault = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.KindOf(scUID),
                     Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID),
+                    BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Vault(scUID),
                     Contract = contract
                 });
             }
@@ -5258,7 +5261,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     // Bitcoin transaction under Bitcoin.OpenWithdrawals.
                     Attested = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID),
                     CustodyModel = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID),
-                    Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID)
+                    Bitcoin = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Vault(scUID),
+                    BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Vault(scUID)
                 });
             }
             catch (Exception ex)
@@ -5660,8 +5664,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 var withdrawal = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Withdrawal(scUID, withdrawalRequestHash);
                 var custody = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.CustodyModelOf(scUID);
                 return Task.FromResult(JsonConvert.SerializeObject(withdrawal == null
-                    ? new { Success = false, Attested = true, CustodyModel = custody, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null }
-                    : new { Success = true, Attested = true, CustodyModel = custody, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal }));
+                    ? new { Success = false, Attested = true, CustodyModel = custody, Message = "No such withdrawal request is recorded on this vault. If it was just sent, it has not been mined yet.", Withdrawal = (object?)null, BitcoinReporting = (VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Answer?)null }
+                    : new { Success = true, Attested = true, CustodyModel = custody, Message = "Withdrawal retrieved", Withdrawal = (object?)withdrawal, BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Withdrawal(scUID, withdrawalRequestHash) }));
             }
             catch (Exception ex)
             {
@@ -5689,7 +5693,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Message = bitcoin != null ? "Vault Bitcoin retrieved" : kind.Note ?? "This vault is not one the chain watches.",
                     SmartContractUID = scUID,
                     Vault = kind,
-                    Bitcoin = bitcoin
+                    Bitcoin = bitcoin,
+                    BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Vault(scUID)
                 }));
             }
             catch (Exception ex)
@@ -5709,7 +5714,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         {
             try
             {
-                return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = "Bitcoin attestation status retrieved", Attestation = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Network() }));
+                return Task.FromResult(JsonConvert.SerializeObject(new { Success = true, Message = "Bitcoin attestation status retrieved", Attestation = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Network(), BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Network() }));
             }
             catch (Exception ex)
             {
@@ -5751,8 +5756,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 var exit = VerifiedXCore.Bitcoin.Attestation.BtcVaultView.Exit(baseBurnTxHash);
                 return Task.FromResult(JsonConvert.SerializeObject(exit == null
-                    ? new { Success = false, Message = "No bridge exit is recorded for this burn.", Exit = (object?)null }
-                    : new { Success = true, Message = "Bridge exit retrieved", Exit = (object?)exit }));
+                    ? new { Success = false, Message = "No bridge exit is recorded for this burn.", Exit = (object?)null, BitcoinReporting = (VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Answer?)null }
+                    : new { Success = true, Message = "Bridge exit retrieved", Exit = (object?)exit, BitcoinReporting = VerifiedXCore.Bitcoin.Attestation.BtcReportDelay.Exit(baseBurnTxHash) }));
             }
             catch (Exception ex)
             {

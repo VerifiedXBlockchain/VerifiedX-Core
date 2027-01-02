@@ -1288,6 +1288,11 @@ namespace VerifiedXCore.Tests
                     case "blockchain.scripthash.get_balance":
                         Interlocked.Increment(ref _balances);
                         return NoBalance ? null : new JObject { ["confirmed"] = Balance, ["unconfirmed"] = 0 };
+                    case "blockchain.scripthash.listunspent":
+                        return new JArray(_transactions.Where(t => t.Value.Confirmations > 0).SelectMany(t => t.Value.Tx.Outputs.AsIndexedOutputs()
+                            .Where(o => o.TxOut.ScriptPubKey.GetDestinationAddress(Net) is { } to && Client.GetScriptHash(to) == (string?)p[0]
+                                && !_transactions.Values.Any(s => s.Tx.Inputs.Any(i => i.PrevOut.Hash.ToString() == t.Key && i.PrevOut.N == o.N)))
+                            .Select(o => new JObject { ["tx_hash"] = t.Key, ["tx_pos"] = o.N, ["height"] = Tip - t.Value.Confirmations + 1, ["value"] = o.TxOut.Value.Satoshi })));
                     case "blockchain.scripthash.get_history":
                         Interlocked.Increment(ref _histories);
                         bool Its(TxOut coin) => coin.ScriptPubKey.GetDestinationAddress(Net) is { } address && Client.GetScriptHash(address) == (string?)p[0];
