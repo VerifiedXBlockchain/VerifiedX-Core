@@ -333,7 +333,7 @@ namespace VerifiedXCore.Services
                     nTx.TransactionStatus = TransactionStatus.Pending;
                     output = await SendTransaction(nTx, account) is { } notSent
                         ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.NotSentMessage(nTx, notSent), Hash = nTx.Hash })
-                        : JsonConvert.SerializeObject(new { Result = "Success", Message = TransactionData.NotRelayedNoteFor(nTx.Hash) is { } waits ? NotRelayedAnswer.Warning(waits) : $"Transaction has been broadcasted.", Hash = nTx.Hash });
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = NotRelayedAnswer.Or(nTx.Hash, $"Transaction has been broadcasted."), Hash = nTx.Hash });
                 }
                 else
                 {
@@ -439,9 +439,12 @@ namespace VerifiedXCore.Services
         /// has taken it yet (the API marks that answer: NotRelayedAnswer); otherwise why it was not sent, for the caller to
         /// say so (TransactionData.NotSentMessage): nothing of it was recorded.
         /// </summary>
-        public static Task<string?> SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null) =>
+        /// <param name="pooled">Run once this node's mempool has it, before the peers are asked: for a record that must not be
+        /// missing should the node stop while it waits for them.</param>
+        public static Task<string?> SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null, Action? pooled = null) =>
             TransactionData.SendOwn(txRequest, async () =>
             {
+                pooled?.Invoke();
                 if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
                 {
                     var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());

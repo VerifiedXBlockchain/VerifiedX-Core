@@ -1957,8 +1957,8 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(VBTCContractV2.GetContract(uid));
 
                 var answer = await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, "xSomeoneElse");
-                Assert.Contains("\"Success\":true", answer);
-                Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == _owner)), "no transfer was built");
+                Assert.Contains("\"Success\":false", answer); // this owner cannot pay its fee, and the route says so
+                Assert.Contains("was not sent", answer);
 
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == _owner); // no balance: kept as failed, after it was built
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);

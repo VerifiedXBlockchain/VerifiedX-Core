@@ -17,7 +17,8 @@ namespace VerifiedXCore.Bitcoin.Models
         Bridging,                 // CreateBridgeLockTx; hand off to the existing bridge flow
         Completed,
         Failed,
-        Abandoned
+        Abandoned,
+        LockWaiting               // the lock is made, and no peer has taken it yet: Completed once it is on chain
     }
 
     public class S3CAutoBridgeState
@@ -40,6 +41,9 @@ namespace VerifiedXCore.Bitcoin.Models
         public decimal CompanionBalanceBefore { get; set; }            // snapshot for delta (§12.3)
         public decimal ArrivedAmount { get; set; }                     // actually-arrived delta, bridged
         public string? LockId { get; set; }                            // once Bridging
+        public string? LockTxHash { get; set; }                        // the lock's VFX transaction
+        /// <summary>What the peers answered this run's latest transaction when none of them took it, until it is mined; null otherwise.</summary>
+        internal VerifiedXCore.Data.TransactionData.NotRelayedNote? NotRelayed { get; set; }
         public string? Error { get; set; }                             // failure / abandon reason
 
         public long StartedTimestamp { get; set; }

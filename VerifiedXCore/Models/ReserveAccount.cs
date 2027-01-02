@@ -997,7 +997,8 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Create ReserveTx NFT Transfer TX
-        public static async Task<(bool, string)> CreateReserveNFTTransferTx(SendNFTTransferPayload sendNFTTransferPayload)
+        /// <summary>Whether the transfer was sent (or its files are still on their way: no hash yet), what to say of it, and its hash.</summary>
+        public static async Task<(bool, string, string? Hash)> CreateReserveNFTTransferTx(SendNFTTransferPayload sendNFTTransferPayload)
         {
             try
             {
@@ -1015,7 +1016,7 @@ namespace VerifiedXCore.Models
                 if (!Globals.Beacons.Any())
                 {
                     SCLogUtility.Log("Error - You do not have any beacons stored.", "SCV1Controller.TransferNFT()");
-                    return (false, "You do not have any beacons stored.");
+                    return (false, "You do not have any beacons stored.", null);
                 }
                 else
                 {
@@ -1025,14 +1026,14 @@ namespace VerifiedXCore.Models
                         if (!beaconConnectionResult)
                         {
                             SCLogUtility.Log("Error - You failed to connect to any beacons.", "SCV1Controller.TransferNFT()");
-                            return (false, "You failed to connect to any beacons.");
+                            return (false, "You failed to connect to any beacons.", null);
                         }
                     }
                     var connectedBeacon = Globals.Beacon.Values.Where(x => x.IsConnected).FirstOrDefault();
                     if (connectedBeacon == null)
                     {
                         SCLogUtility.Log("Error - You have lost connection to beacons. Please attempt to resend.", "SCV1Controller.TransferNFT()");
-                        return (false, "You have lost connection to beacons. Please attempt to resend.");
+                        return (false, "You have lost connection to beacons. Please attempt to resend.", null);
                     }
                     toAddress = toAddress.Replace(" ", "").ToAddressNormalize();
                     var localAddress = AccountData.GetSingleAccount(toAddress);
@@ -1067,28 +1068,29 @@ namespace VerifiedXCore.Models
                         if (aqResult)
                         {
                             var transferBeacon = localAddress == null ? connectedBeacon : null;
-                            _ = Task.Run(() => SmartContractService.TransferSmartContract(sc, toAddress, transferBeacon, md5List, backupURL, true, key, sendNFTTransferPayload.UnlockDelayHours));
-
-                            var success = JsonConvert.SerializeObject(new { Success = true, Message = "NFT Transfer has been started." });
-                            SCLogUtility.Log($"NFT Process Completed in CLI. SCUID: {sc.SmartContractUID}. Response: NFT Transfer has been started.", "SCV1Controller.TransferNFT()");
-                            return (true, "NFT Transfer has been started.");
+                            var sent = await SmartContractService.SentOrUploading(uploaded =>
+                                SmartContractService.TransferSmartContract(sc, toAddress, transferBeacon, md5List, backupURL, true, key, sendNFTTransferPayload.UnlockDelayHours, uploaded: uploaded));
+                            (bool, string, string?) answer = sent is not { } done ? (true, SmartContractService.StillUploadingWords, null)
+                                : done.Tx is { } tx ? (true, "NFT transfer transaction has been sent.", tx.Hash) : (false, done.Why!, null);
+                            SCLogUtility.Log($"NFT Process Completed in CLI. SCUID: {sc.SmartContractUID}. Response: {answer.Item2}", "SCV1Controller.TransferNFT()");
+                            return answer;
                         }
                         else
                         {
                             SCLogUtility.Log($"Failed to add upload to Asset Queue - TX terminated. Data: scUID: {sc.SmartContractUID} | toAddres: {toAddress} | Locator: {connectedBeacon.Beacons.BeaconLocator} | MD5List: {md5List} | backupURL: {backupURL}", "SCV1Controller.TransferNFT()");
-                            return (false, "Failed to add upload to Asset Queue. Please check logs for more details.");
+                            return (false, "Failed to add upload to Asset Queue. Please check logs for more details.", null);
                         }
                     }
                     else
                     {
                         SCLogUtility.Log($"Beacon upload failed. Result was : {result}", "SCV1Controller.TransferNFT()");
-                        return (false,  $"Beacon upload failed. Result was : {result}");
+                        return (false,  $"Beacon upload failed. Result was : {result}", null);
                     }
                 }
             }
             catch(Exception ex) 
             {
-                return (false, $"Beacon upload failed. Unknown Error : {ApiErrorText.For(ex)}");
+                return (false, $"Beacon upload failed. Unknown Error : {ApiErrorText.For(ex)}", null);
             }
 
         }
@@ -1347,7 +1349,7 @@ namespace VerifiedXCore.Models
                     if (await TransactionData.SubmitOwnRecover(tx) is { } noneTook)
                     {
                         ErrorLogUtility.LogError($"Recover() {tx.Hash} of {account.Address}: {noneTook}.", "ReserveAccount.CreateReserveRecoverTx()");
-                        return (null, $"Recover() {tx.Hash} was not sent: {noneTook}.");
+                        return (null, TransactionData.RecoverNotTakenMessage(tx, noneTook));
                     }
 
                     return (tx, "");

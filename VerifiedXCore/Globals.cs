@@ -2641,9 +2641,12 @@ namespace VerifiedXCore
         /// <summary>
         /// This node has sent its validator's exit and must not announce itself again: the heartbeat loop re-announces a
         /// validator the registry shows as inactive, which would undo the exit and, under the bond, resume the lock.
-        /// Cleared when validating is started again.
+        /// Cleared when validating is started again: at once, or once that exit no longer waits to be mined when it still does
+        /// (ValidatorService.KeepsQuietAfterExit).
         /// </summary>
         public static bool ValidatorExitSent = false;
+        /// <summary>Validating was started again after the exit <see cref="ValidatorExitSent"/> tells of.</summary>
+        public static bool ValidatorStartedAfterExit = false;
 
         /// <summary>
         /// Item 5: the "manual" bid-signature bypass is honoured only for M_Sale_Start() (the validator set it for that

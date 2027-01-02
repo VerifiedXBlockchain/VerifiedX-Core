@@ -953,7 +953,8 @@ namespace VerifiedXCore.Controllers
                 }
                 else
                 {
-                    output = "Smart contract has been published to mempool";
+                    // Said in the text itself: a plain answer has no fields to say it in.
+                    output = NotRelayedAnswer.Or(scTx.Hash, "Smart contract has been published to mempool");
                     SCLogUtility.Log($"Smart contract has been published to mempool : {scMain.SmartContractUID}", "SCV1Controller.MintSmartContract(string id)");
                 }
             }
@@ -1043,10 +1044,11 @@ namespace VerifiedXCore.Controllers
                                     // to the beacon anyway was refused (403) and terminated the transfer
                                     // (VerifiedX-Issues#365).
                                     var transferBeacon = localAddress == null ? connectedBeacon : null;
-                                    _ = Task.Run(() => SmartContractService.TransferSmartContract(sc, toAddress, transferBeacon, md5List, backupURL));
-                                        
-                                    var success = JsonConvert.SerializeObject(new {Result = "Success", Message = "NFT Transfer has been started." });
-                                    output = success;
+                                    var sent = await SmartContractService.SentOrUploading(uploaded =>
+                                        SmartContractService.TransferSmartContract(sc, toAddress, transferBeacon, md5List, backupURL, uploaded: uploaded));
+                                    output = sent is not { } done ? JsonConvert.SerializeObject(new { Result = "Success", Message = SmartContractService.StillUploadingWords, Relayed = false, RelayStatus = SmartContractService.UploadingStatus })
+                                        : done.Tx is { } tx ? JsonConvert.SerializeObject(new { Result = "Success", Message = "NFT transfer transaction has been sent.", Hash = tx.Hash })
+                                        : JsonConvert.SerializeObject(new { Result = "Fail", Message = done.Why });
                                     SCLogUtility.Log($"NFT Process Completed in CLI. SCUID: {sc.SmartContractUID}. Response: {output}", "SCV1Controller.TransferNFT()");
                                     return output;
                                 }
@@ -1167,10 +1169,12 @@ namespace VerifiedXCore.Controllers
                     var assets = await NFTAssetFileUtility.GetAssetListFromSmartContract(sc);
                     var md5List = await MD5Utility.GetMD5FromSmartContract(sc);
 
-                    _ = Task.Run(() => SmartContractService.StartTransferSaleSmartContractTX(sc, 
-                        scUID, toAddress, saleAmount, purchaseKey, connectedBeacon, md5List, backupURL));
+                    var sent = await SmartContractService.SentOrUploading(uploaded => SmartContractService.StartTransferSaleSmartContractTX(sc,
+                        scUID, toAddress, saleAmount, purchaseKey, connectedBeacon, md5List, backupURL, uploaded));
 
-                    var success = JsonConvert.SerializeObject(new { Success = true, Message = "NFT Transfer has been started." });
+                    var success = sent is not { } done ? JsonConvert.SerializeObject(new { Success = true, Message = SmartContractService.StillUploadingWords, Relayed = false, RelayStatus = SmartContractService.UploadingStatus })
+                        : done.Tx is { } tx ? JsonConvert.SerializeObject(new { Success = true, Message = "NFT sale transaction has been sent.", Hash = tx.Hash })
+                        : JsonConvert.SerializeObject(new { Success = false, Message = done.Why });
                     SCLogUtility.Log($"NFT Process Completed in CLI. SCUID: {sc.SmartContractUID}. Response: {success}", "SCV1Controller.TransferNFT()");
                     return success;                    
 

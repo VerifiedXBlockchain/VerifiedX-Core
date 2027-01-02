@@ -1159,17 +1159,23 @@ namespace VerifiedXCore.Controllers
                     if (!added && Globals.MemBlocks.ContainsKey(transaction.Hash))
                         return JsonConvert.SerializeObject(new { Result = "Success", Message = "Transaction has already been mined.", Hash = transaction.Hash });
 
+                    // A reserve's Recover() sent raw is answered as the Recover endpoint answers one: as sent only when a peer took it.
+                    string? recoverNotTaken = null;
                     await TransactionData.SendSubmitted(transaction,
                         // A sale completion sent raw uses this wallet's bid, as one built here does.
                         record: () => { VerifiedXCore.Models.DST.Bid.MarkUsedByCompletion(transaction); return Task.CompletedTask; },
                         // Submitted again while it waits, it goes out again as it waits: this copy was not judged.
-                        send: added ? null : async () =>
+                        send: async () =>
                         {
-                            var waiting = TransactionData.GetPool().FindOne(x => x.Hash == transaction.Hash);
-                            if (waiting?.Amount == transaction.Amount && waiting.Fee == transaction.Fee) await P2PClient.SendTXMempool(waiting);
+                            var waiting = added ? transaction : TransactionData.GetPool().FindOne(x => x.Hash == transaction.Hash);
+                            if (waiting?.Amount != transaction.Amount || waiting.Fee != transaction.Fee) return;
+                            if (SameBlockDebitGuard.IsReserveRecover(waiting)) recoverNotTaken = await TransactionData.RelayOwnRecover(waiting);
+                            else await TransactionData.RelayOwn(waiting, pooled: true);
                         });
 
-                    output = JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = transaction.Hash });
+                    output = recoverNotTaken != null
+                        ? JsonConvert.SerializeObject(new { Result = "Fail", Message = TransactionData.RecoverNotTakenMessage(transaction, recoverNotTaken), Hash = transaction.Hash })
+                        : JsonConvert.SerializeObject(new { Result = "Success", Message = $"Transaction has been broadcasted.", Hash = transaction.Hash });
                 }
                 else
                 {

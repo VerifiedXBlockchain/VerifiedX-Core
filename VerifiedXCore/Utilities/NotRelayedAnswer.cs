@@ -11,11 +11,13 @@ namespace VerifiedXCore.Utilities
     /// <summary>
     /// Marks a wallet API answer about a transaction this request sent that no peer took (TransactionData.RelayOwn), so a
     /// client can tell it from one that was relayed without reading the message: <c>Relayed: false</c>,
+    /// <c>RelayStatus</c> (Refused, Unknown, HeldHere or NotSent: TransactionData.NotRelayedNote.Status),
     /// <c>WaitsInMempool</c> (this node's mempool has it and sends it again: it must not be sent again), its <c>Hash</c>,
     /// and the peers' answers (<c>PeersAccepted</c>, <c>PeersRefused</c>, <c>PeersSilent</c>, <c>PushedToInbound</c>). An
-    /// answer that reads as accepted (one that waits in the mempool is answered so) also gets a <c>Warning</c>. Every marked
-    /// answer also carries the headers <c>X-VFX-Relayed</c>, <c>X-VFX-Waits-In-Mempool</c> and <c>X-VFX-Tx-Hash</c>, which
-    /// is all a plain-text answer (a bare hash, say) can carry without changing it.
+    /// answer that reads as accepted (one that waits in the mempool is answered so) also gets a <c>Warning</c>, and its
+    /// message says the same: the sentence that says it was sent gives way to the warning. So does a plain-text answer. Every
+    /// marked answer also carries the headers <c>X-VFX-Relayed</c>, <c>X-VFX-Relay-Status</c>, <c>X-VFX-Waits-In-Mempool</c>
+    /// and <c>X-VFX-Tx-Hash</c>.
     /// <para>
     /// What is marked is scoped to the request that sent it: the API filter every wallet controller carries
     /// (Controllers.ActionFilterController) opens a scope when the action starts, RelayOwn notes into the scope it runs in,
@@ -78,6 +80,7 @@ namespace VerifiedXCore.Utilities
                 return;
             var headers = context.HttpContext.Response.Headers;
             headers["X-VFX-Relayed"] = "false";
+            headers["X-VFX-Relay-Status"] = note.Status;
             headers["X-VFX-Waits-In-Mempool"] = note.WaitsInMempool ? "true" : "false";
             headers["X-VFX-Tx-Hash"] = note.Hash;
         }
@@ -96,7 +99,8 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// A text answer of a request that sent <paramref name="notRelayed"/>, marked. A JSON object gets the fields; a plain
         /// "Transaction ... was not sent: ..." message becomes <c>{ Success: false, Message, Relayed, WaitsInMempool, Hash }</c>;
-        /// any other text is left as it is (the headers say it).
+        /// a bare hash becomes the warning, which names it, and any other text is followed by it. A list is left as it is
+        /// (the headers say it).
         /// </summary>
         public static string MarkText(string text, IReadOnlyList<TransactionData.NotRelayedNote> notRelayed) =>
             notRelayed.Count == 0 ? text : MarkTextFor(text, notRelayed).Text;
@@ -113,8 +117,13 @@ namespace VerifiedXCore.Utilities
             }
             if (answer == null)
             {
-                if (!text.Contains(" was not sent: ", StringComparison.Ordinal))
+                if (text.TrimStart().StartsWith('['))
                     return (text, hit);
+                if (!text.Contains(" was not sent: ", StringComparison.Ordinal))
+                {
+                    var warning = Warning(hit);
+                    return (text.Contains(warning, StringComparison.Ordinal) ? text : string.IsNullOrWhiteSpace(text) || IsBareHash(text) ? warning : $"{text.TrimEnd().TrimEnd('.')}. {warning}", hit);
+                }
                 answer = new JsonObject { ["Success"] = false, ["Message"] = text };
             }
             AddFields(answer, hit);
@@ -136,10 +145,14 @@ namespace VerifiedXCore.Utilities
         /// <summary>The warning an accepted answer carries for a transaction no peer took yet.</summary>
         public static string Warning(TransactionData.NotRelayedNote note) =>
             note.LeftTheMempool ? $"Transaction {note.Hash} was not taken by any peer it was relayed to ({note.Answers.NoneTookReason()}). {TransactionData.LeftTheMempoolWords}."
-            : !note.WaitsInMempool ? $"Transaction {note.Hash} was not sent: {TransactionData.NotPooledWords}."
+            : !note.WaitsInMempool ? $"Transaction {note.Hash} was not sent: {note.WhyNotPooled ?? TransactionData.NotPooledWords}."
             : note.Answers.EveryAnswerRefused
                 ? $"Transaction {note.Hash}: every peer that answered refused it ({note.Answers.Refused} answered TFVP, which a peer also answers when it is too busy to judge it{(note.Answers.Unanswered > 0 ? $"; {note.Answers.Unanswered} did not answer" : "")}); it waits in this node's mempool until it expires, from which this node sends it to its peers again while it keeps it there; do not send it again."
                 : $"Transaction {note.Hash} was not yet taken by any peer ({note.Answers.NoneTookReason()}). This node's mempool keeps it and this node sends it to its peers again while it does: do not send it again.";
+
+        /// <summary>What a plain text says of the transaction <paramref name="hash"/>, which was made: <paramref name="sent"/>, or the
+        /// warning while no peer has taken it. For the answers that have no fields, and the console.</summary>
+        public static string Or(string hash, string sent) => TransactionData.NotRelayedNoteFor(hash) is { } note ? Warning(note) : sent;
 
         private static void AddFields(JsonObject answer, TransactionData.NotRelayedNote hit)
         {
@@ -148,6 +161,7 @@ namespace VerifiedXCore.Utilities
             string Name(string pascal) => lower ? char.ToLowerInvariant(pascal[0]) + pascal[1..] : pascal;
 
             answer[Name("Relayed")] = false;
+            answer[Name("RelayStatus")] = hit.Status;
             answer[Name("WaitsInMempool")] = hit.WaitsInMempool;
             if (!answer.ContainsKey(Name("Hash")))
                 answer[Name("Hash")] = hit.Hash;
@@ -156,8 +170,38 @@ namespace VerifiedXCore.Utilities
             answer[Name("PeersSilent")] = hit.Answers.Unanswered;
             answer[Name("PushedToInbound")] = hit.Answers.PushedToInbound;
             answer[Name("PeersNotAsked")] = hit.Answers.NotAsked;
-            if (ReadsAsSuccess(answer))
-                answer[Name("Warning")] = Warning(hit);
+            if (ReadsAsFailure(answer))
+                return;
+            var warning = Warning(hit);
+            answer[Name("Warning")] = warning;
+            if (!ReadsAsSuccess(answer))
+                return; // a transaction or a record answered as it is: its own fields are left alone
+            foreach (var name in new[] { "Message", "message" })
+                if (answer[name] is JsonValue message && message.TryGetValue<string>(out var said))
+                    answer[name] = InsteadOfSent(said, warning);
+        }
+
+        /// <summary>An accepted answer's message with its first sentence, which says the transaction was sent, replaced by the
+        /// warning; the sentences after it say what comes next and are kept. One that says it already, or holds only the hash,
+        /// is left as it is.</summary>
+        private static string InsteadOfSent(string message, string warning)
+        {
+            if (message.Contains(warning, StringComparison.Ordinal) || IsBareHash(message)) return message;
+            var end = message.IndexOf(". ", StringComparison.Ordinal);
+            return end < 0 ? warning : $"{warning} {message[(end + 2)..]}";
+        }
+
+        private static bool IsBareHash(string text) => text.Trim() is { Length: 64 } hash && NamesAHash.IsMatch(hash);
+
+        private static bool ReadsAsFailure(JsonObject answer)
+        {
+            foreach (var name in new[] { "Success", "success" })
+                if (answer[name] is JsonValue flag && flag.TryGetValue<bool>(out var ok) && !ok)
+                    return true;
+            foreach (var name in new[] { "Result", "result" })
+                if (answer[name] is JsonValue result && result.TryGetValue<string>(out var said) && said.StartsWith("Fail", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
         }
 
         private static bool ReadsAsSuccess(JsonObject answer)

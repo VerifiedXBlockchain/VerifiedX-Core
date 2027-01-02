@@ -394,7 +394,9 @@ namespace VerifiedXCore.Controllers
 
                 var result = await ReserveAccount.CreateReserveNFTTransferTx(sendNFTTransferPayload);
 
-                output = JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"{result.Item2}" });
+                output = result.Item1 && result.Hash == null
+                    ? JsonConvert.SerializeObject(new { Success = true, Message = result.Item2, Relayed = false, RelayStatus = SmartContractService.UploadingStatus })
+                    : JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"{result.Item2}", result.Hash });
             }
             catch (Exception ex)
             {

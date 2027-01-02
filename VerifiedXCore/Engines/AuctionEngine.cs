@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Newtonsoft.Json;
+using VerifiedXCore.Data;
 using VerifiedXCore.DST;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.DST;
@@ -533,10 +534,56 @@ namespace VerifiedXCore.Engines
             }
         }
 
+        /// <summary>What became of a sale's transaction no peer had taken when it was sent.</summary>
+        internal enum WaitingSale { Mined, Waits, Gone }
+
+        internal static WaitingSale StateOf(Listing listing)
+        {
+            var contract = SmartContractStateTrei.GetSmartContractHeader(listing.SmartContractUID);
+            if (contract != null && listing.WinningAddress != null
+                && (contract.OwnerAddress == listing.WinningAddress || (contract.IsLocked && contract.NextOwner == listing.WinningAddress)))
+                return WaitingSale.Mined;
+            if (TransactionData.GetAll()?.FindOne(x => x.Hash == listing.SaleTXHash)?.TransactionStatus == TransactionStatus.Success)
+                return WaitingSale.Mined;
+            return TransactionData.WasSubmitted(listing.SaleTXHash) ? WaitingSale.Waits : WaitingSale.Gone;
+        }
+
+        /// <summary>
+        /// Settles a sale whose transaction was sent and taken by no peer: complete once it is mined, and failed, to be tried
+        /// again (RetrySale), once it has left this node's mempool unmined. While it waits there a second one is never made.
+        /// </summary>
+        internal static WaitingSale SettleWaitingSale(Listing listing)
+        {
+            var state = StateOf(listing);
+            if (state == WaitingSale.Waits) return state;
+            if (state == WaitingSale.Mined) listing.IsSaleComplete = true;
+            else
+            {
+                listing.IsSaleTXSent = false;
+                listing.SaleHasFailed = true;
+                AuctionLogUtility.Log($"The sale transaction {listing.SaleTXHash} of listing {listing.Id} was never mined and has left this node's mempool; the sale can be retried.", "AuctionEngine.SettleWaitingSale()");
+            }
+            _ = Listing.SaveListing(listing);
+            return state;
+        }
+
+        /// <summary>A sale that was sent, and is not known to have reached a peer.</summary>
+        internal static bool SaleWaits(Listing x) => x.IsSaleTXSent && !x.IsSaleComplete && !string.IsNullOrEmpty(x.SaleTXHash);
+
+        internal static void SettleWaitingSales()
+        {
+            foreach (var listing in Listing.GetAllListings()?.Where(SaleWaits).ToList() ?? new List<Listing>())
+            {
+                try { SettleWaitingSale(listing); }
+                catch (Exception ex) { AuctionLogUtility.Log($"Listing {listing.Id}: {ex.Message}", "AuctionEngine.SettleWaitingSales()"); }
+            }
+        }
+
         public static void ProcessSales()
         {
             try
             {
+                SettleWaitingSales();
                 var listings = Listing.GetAllListings();
                 if (listings?.Count() > 0)
                 {

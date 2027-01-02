@@ -240,5 +240,78 @@ namespace VerifiedXCore.Tests
                 Globals.ValidatorExitSent = priorSent;
             }
         }
+
+        /// <summary>
+        /// A validator that sends its exit and is turned on again while that exit still waits announces itself once the exit is out of the way,
+        /// in the same run: it stayed silent until the node was restarted, and lost its place. Nobody turning it on again, it stays quiet for
+        /// good: an announcement after the exit would undo it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AValidatorTurnedOnAgainWhileItsExitWaits_AnnouncesItselfOnceTheExitIsGone(bool turnedOnAgain)
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit);
+            try
+            {
+                await StartTheRule();
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = false });
+                Validators.Validator.GetAll().InsertSafe(new Validators { Address = v.Address, UniqueName = "v", NodeIP = "SELF", IsActive = true });
+                Globals.ValidatorAddress = v.Address;
+                (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (false, true); // it validated until now
+
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                if (turnedOnAgain)
+                    Assert.Contains("Success! The requested account has been turned on", await new VerifiedXCore.Controllers.V1Controller().TurnOnValidator(v.Address));
+
+                // The exit waits: an announcement beside it would take its nonce, and mined after it would undo it.
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                var register = (Task)typeof(ValidatorService).GetMethod("SendVBTCV2RegistrationTx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, null)!;
+                Assert.Same(register, await Task.WhenAny(register, Task.Delay(TimeSpan.FromSeconds(5)))); // at once: nothing is sent
+                Assert.Equal(hash, Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == v.Address)).Hash);
+
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash); // mined
+                Assert.Equal(!turnedOnAgain, ValidatorService.KeepsQuietAfterExit());
+                Assert.Equal(!turnedOnAgain, Globals.ValidatorExitSent);
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorPublicKey, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = prior;
+            }
+        }
+
+        /// <summary>A node that restarts while its exit waits keeps quiet, and its next start of validating announces it once the exit is gone.</summary>
+        [Fact]
+        public async Task ANodeRestartedWhileItsExitWaits_KeepsQuiet()
+        {
+            var prior = (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit);
+            try
+            {
+                await StartTheRule();
+                var v = _old[5];
+                AccountData.GetAccounts().InsertSafe(new Account { Address = v.Address, PublicKey = v.Pub, PrivateKey = "0" + v.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = v.Address;
+                var (sent, hash) = await ValidatorService.SendValidatorExit(v.Address);
+                Assert.True(sent, hash);
+
+                (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (false, false); // as a start finds them
+                typeof(ValidatorService).GetMethod("CleanStaleValidatorTxsFromMempool", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, null);
+
+                Assert.Equal(hash, Assert.Single(PooledExitsOf(v)).Hash);
+                Assert.True(ValidatorService.KeepsQuietAfterExit());
+                TransactionData.GetPool().DeleteManySafe(x => x.Hash == hash);
+                Assert.True(ValidatorService.KeepsQuietAfterExit()); // nobody started validating again
+                ValidatorService.ValidatingAgain();
+                Assert.False(ValidatorService.KeepsQuietAfterExit());
+            }
+            finally
+            {
+                (Globals.ValidatorAddress, Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = prior;
+            }
+        }
     }
 }

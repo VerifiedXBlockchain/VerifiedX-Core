@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
     /// The wallet connects to a local hub over a real connection (P2PClient.ManualConnectToPeers), which answers as a peer does.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class WalletSendPeerAnswerTests : IAsyncLifetime
+    public partial class WalletSendPeerAnswerTests : IAsyncLifetime
     {
         /// <summary>A peer that answers every relayed transaction with <see cref="Answer"/>, or holds it when that is null.</summary>
         public class PeerHub : Hub
@@ -351,7 +351,8 @@ namespace VerifiedXCore.Tests
 
             var why = await WalletService.SendTransaction(tx, AccountData.GetSingleAccount(_sender.Address)!);
 
-            Assert.Equal(TransactionData.NotPooledWords, why);
+            Assert.StartsWith(TransactionData.NotPooledWords, why);
+            Assert.Contains($"already has {MempoolEvictionUtility.MaxPendingVbtcTransfersPerSender} vBTC transfers waiting", why); // which limit kept it out
             Assert.False(Pooled(tx.Hash));
             Assert.Null(TransactionData.GetAll().FindOne(x => x.Hash == tx.Hash));
             Assert.Equal(balance, AccountData.GetSingleAccount(_sender.Address)!.Balance);
@@ -549,7 +550,7 @@ namespace VerifiedXCore.Tests
         /// Runs an action as the wallet API does, inside the filter every wallet controller carries
         /// (ActionFilterController), and returns the answer it writes.
         /// </summary>
-        private static async Task<IActionResult> ThroughTheApiFilter(string controller, string action, Func<Task<IActionResult>> run)
+        internal static async Task<IActionResult> ThroughTheApiFilter(string controller, string action, Func<Task<IActionResult>> run)
         {
             var context = new ActionContext(new DefaultHttpContext(), new RouteData(), new ControllerActionDescriptor { ControllerName = controller, ActionName = action });
             var filter = new ActionFilterController();
@@ -692,7 +693,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void APlainNotSentMessage_BecomesAFailAnswerWithTheFields_AndOtherTextIsLeftAlone()
+        public void APlainNotSentMessage_BecomesAFailAnswerWithTheFields_AndOtherTextIsFollowedByTheWarning()
         {
             var hash = new string('a', 64);
             var notRelayed = new List<TransactionData.NotRelayedNote> { new(hash, false, new P2PClient.RelayAnswers(0, 0, 0)) };
@@ -704,7 +705,9 @@ namespace VerifiedXCore.Tests
             Assert.False((bool)marked["WaitsInMempool"]!);
             Assert.Equal(hash, (string?)marked["Hash"]);
             Assert.Null(marked["Warning"]);
-            Assert.Equal($"Smart contract {hash} has been published", NotRelayedAnswer.MarkText($"Smart contract {hash} has been published", notRelayed));
+            Assert.Equal($"Smart contract {hash} has been published. {NotRelayedAnswer.Warning(notRelayed[0])}", NotRelayedAnswer.MarkText($"Smart contract {hash} has been published", notRelayed));
+            Assert.Equal(NotRelayedAnswer.Warning(notRelayed[0]), NotRelayedAnswer.MarkText(hash, notRelayed)); // a bare hash: the warning names it
+            Assert.Equal($"[\"{hash}\"]", NotRelayedAnswer.MarkText($"[\"{hash}\"]", notRelayed)); // a list: the headers say it
             // A JSON answer of the request that sent it is marked though it names no hash (the request's own note).
             var unnamed = JObject.Parse(NotRelayedAnswer.MarkText("{\"Success\":true}", notRelayed));
             Assert.Equal(hash, (string?)unnamed["Hash"]);

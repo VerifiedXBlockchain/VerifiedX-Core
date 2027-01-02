@@ -54,7 +54,28 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static int BtcArrivalPoll = BtcArrivalPollSeconds;
 
         public static S3CAutoBridgeState? GetStatus(string orchestrationId)
-            => _orchestrations.TryGetValue(orchestrationId, out var s) ? s : null;
+        {
+            if (!_orchestrations.TryGetValue(orchestrationId, out var s)) return null;
+            SettleLock(s);
+            return s;
+        }
+
+        /// <summary>
+        /// A run whose lock no peer had taken is completed once the chain holds the lock, and failed once the lock can no longer
+        /// come: it left this node's mempool unmined. Looked at when the run's status is asked.
+        /// </summary>
+        private static void SettleLock(S3CAutoBridgeState s)
+        {
+            if (s.Status != S3CAutoBridgeStatus.LockWaiting) return;
+            if (VBTCBridgeLockState.GetByLockId(s.LockId!) is { } onChain && VBTCService.IsOwnersLock(onChain, s.RequesterAddress))
+            {
+                s.NotRelayed = null;
+                Set(s, S3CAutoBridgeStatus.Completed);
+            }
+            // (The lock's record names its transaction: a retry of the lock makes a new one.)
+            else if (!TransactionData.WasSubmitted(BridgeLockRecord.GetByLockId(s.LockId!)?.VfxLockTxHash ?? s.LockTxHash))
+                Set(s, S3CAutoBridgeStatus.Failed, $"The bridge lock {s.LockTxHash} was never mined and has left this node's mempool. Funds safe as vBTC in the companion: bridge manually, or retry lock {s.LockId}.");
+        }
 
         /// <summary>
         /// Kick off an orchestration. Returns immediately with the initial state (incl. the derived
@@ -103,6 +124,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 "S3CAutoBridgeService.RunOrchestration");
         }
 
+        /// <summary>The run's last step: its lock is made. Not completed while no peer has taken it: this node is the only one known to have it.</summary>
+        internal static void LockMade(S3CAutoBridgeState s, string? lockId, string? txHash)
+        {
+            s.LockId = lockId;
+            s.LockTxHash = txHash;
+            s.NotRelayed = txHash == null ? null : TransactionData.NotRelayedNoteFor(txHash);
+            Set(s, s.NotRelayed == null ? S3CAutoBridgeStatus.Completed : S3CAutoBridgeStatus.LockWaiting);
+        }
+
         internal static async Task RunOrchestration(S3CAutoBridgeState s)
         {
             try
@@ -123,6 +153,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     s.PublicScUID = created.Value.scUID;
                     s.PublicDepositAddress = created.Value.depositAddress;
                     s.CompanionCreateTxHash = created.Value.txHash;
+                    s.NotRelayed = created.Value.txHash == null ? null : TransactionData.NotRelayedNoteFor(created.Value.txHash);
                     companion = VBTCContractV2.GetContract(created.Value.scUID);
                     s.CompanionBalanceBefore = 0M;   // fresh companion
                 }
@@ -163,6 +194,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return;
                 }
                 s.PublicDepositAddress = confirmedDeposit;
+                s.NotRelayed = null;
 
                 // 2. Wait for the S3C contract's withdrawal slot to be free (§0 / §12.4).
                 Set(s, S3CAutoBridgeStatus.WaitingForContractFree);
@@ -175,6 +207,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     s.S3CContractUID, s.RequesterAddress, s.PublicDepositAddress!, s.RequestedAmount, FeeRate);
                 if (!reqOk)
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal request failed: {reqTxHash}. Funds still in the S3C contract."); return; }
+
+                s.NotRelayed = TransactionData.NotRelayedNoteFor(reqTxHash);
 
                 // A block may carry the request until it is older than its block allows; its timestamp is no later than now.
                 var requestDeadline = RequestClock() + MinedWithinSeconds;
@@ -192,6 +226,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!comp.Success && !Attestation.BtcVaultView.IsInTheChainsHands(comp.ErrorMessage))
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Withdrawal completion failed: {comp.ErrorMessage}. Funds still in the S3C contract."); return; }
 
+                s.NotRelayed = null;
                 // 4. Wait for the BTC to arrive at the companion deposit address (confirmed delta).
                 Set(s, S3CAutoBridgeStatus.AwaitingBTCArrival);
                 var arrivalWindow = Attestation.BtcAttestBalance.IsAttestedVault(s.PublicScUID) ? BtcArrivalMaxSeconds * 4 : BtcArrivalMaxSeconds;
@@ -214,8 +249,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     s.PublicScUID!, s.RequesterAddress, s.ArrivedAmount, s.EvmDestination);
                 if (!bridge.Success)
                 { Set(s, S3CAutoBridgeStatus.Failed, $"Bridge submission failed: {bridge.Message}. Funds safe as vBTC in the companion."); return; }
-                s.LockId = bridge.LockId;
-                Set(s, S3CAutoBridgeStatus.Completed);
+                LockMade(s, bridge.LockId, bridge.VfxTxHash);
             }
             catch (Exception ex)
             {

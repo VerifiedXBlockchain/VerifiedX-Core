@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.HttpOverrides;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Utilities;
 using Spectre.Console;
 using System.IO;
@@ -174,7 +175,7 @@ namespace VerifiedXCore.Voting
 
                                 if (result.Item1 != null)
                                 {
-                                    Console.WriteLine(result.Item1.Hash);
+                                    Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, result.Item1.Hash));
                                 }
                                 else
                                 {
@@ -198,7 +199,7 @@ namespace VerifiedXCore.Voting
 
                                 if (result.Item1 != null)
                                 {
-                                    Console.WriteLine(result.Item1.Hash);
+                                    Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, result.Item1.Hash));
                                 }
                                 else
                                 {
@@ -365,7 +366,7 @@ namespace VerifiedXCore.Voting
                             }
                             else
                             {
-                                Console.WriteLine($"Success (TX ID): {result.Item1.Hash}");
+                                Console.WriteLine(NotRelayedAnswer.Or(result.Item1.Hash, $"Success (TX ID): {result.Item1.Hash}"));
                             }
                         }
                         else

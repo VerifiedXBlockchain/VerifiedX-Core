@@ -1110,7 +1110,7 @@ window.openBridge=function(scUID,owner,bal){
   el('br-contract-disp').value=scUID;el('br-bal-disp').value=fmtBal(bal)+' vBTC';
   el('br-amount').value='';el('br-evm').value='';el('br-evm').readOnly=true;
   el('br-evm').style.color='var(--accent)';
-  hideMsg('br-msg');
+  hideMsg('br-msg');sendReady('br-btn','Bridge to Base');
   el('br-derived-addr').textContent='Loading...';
   el('br-derived-addr-val').value='';
   el('br-eth-bal').textContent='--';el('br-vbtcb-bal').textContent='--';
@@ -1215,7 +1215,7 @@ window.doForceRetryBridge=function(lockId){
   fetch('/wallet/api/vbtc/bridge/forceRetry/'+encodeURIComponent(lockId)+'/'+encodeURIComponent(selAddr),{method:'POST'})
     .then(function(r){return r.json();})
     .then(function(d){
-      if(d.success){alert('Force retry started! '+d.message);loadBridgeHistory();}
+      if(d.success){alert(notRelayed(d)?relayNote(d):'Force retry started! '+d.message);loadBridgeHistory();}
       else{alert('Force retry failed: '+(d.message||'Unknown error'));}
     }).catch(function(e){alert('Request failed: '+e);});
 };
@@ -1365,7 +1365,7 @@ window.openSendVFX=function(){
   el('s-from').value=selAddr||'';
   el('s-to').value='';
   el('s-amount').value='';
-  hideMsg('s-msg');
+  hideMsg('s-msg');sendReady('s-btn','Send');
   el('send-overlay').classList.add('on');
 };
 window.closeSend=function(){el('send-overlay').classList.remove('on');};
@@ -1400,7 +1400,7 @@ window.openTransferNFT=function(scUID,name){
   el('nft-scuid').value=scUID;
   el('nft-name-disp').value=name+'   ('+scUID.substring(0,16)+'...)';
   el('nft-to').value='';
-  hideMsg('nft-msg');
+  hideMsg('nft-msg');sendReady('nft-btn','Transfer');
   el('nft-overlay').classList.add('on');
 };
 window.closeNFT=function(){el('nft-overlay').classList.remove('on');};
@@ -1418,8 +1418,10 @@ window.doTransferNFT=function(){
     })
     .then(function(t){
       btn.disabled=false;btn.textContent='Transfer';
-      var ok=t.includes('Success')||t.includes('success');
-      showMsg('nft-msg',t,ok?'ok':'err');
+      var d;try{d=JSON.parse(t);}catch(e){d={Result:'Fail',Message:t||'Transfer failed.'};}
+      var ok=d.Result==='Success'||d.Success===true;
+      if(ok&&notRelayed(d)){showMsg('nft-msg',d.Warning?relayNote(d):d.Message,'err');btn.disabled=true;btn.textContent=d.Warning?'Accepted, not relayed':'Uploading';return;}
+      showMsg('nft-msg',d.Message||t,ok?'ok':'err');
       if(ok){setTimeout(function(){closeNFT();tabLoaded.nfts=false;loadNFTs();},2000);}
     })
     .catch(function(e){
@@ -1436,7 +1438,7 @@ window.openSendToken=function(scUID,name,ticker){
   el('tok-to').value='';
   el('tok-amount').value='';
   el('tok-fee').value='';
-  hideMsg('tok-msg');
+  hideMsg('tok-msg');sendReady('tok-btn','Send');
   el('tok-overlay').classList.add('on');
 };
 window.closeTok=function(){el('tok-overlay').classList.remove('on');};
@@ -1462,6 +1464,7 @@ window.doTransferToken=function(){
       btn.disabled=false;btn.textContent='Send';
       var d;try{d=JSON.parse(t);}catch(e){d={Success:t.includes('Success'),Message:t};}
       var ok=d.Success||d.success;
+      if(ok&&notRelayed(d)){showMsg('tok-msg',relayNote(d),'err');btn.disabled=true;btn.textContent='Accepted, not relayed';return;}
       showMsg('tok-msg',d.Message||d.message||t,ok?'ok':'err');
       if(ok){setTimeout(function(){closeTok();loadAccounts();},2000);}
     })
@@ -1479,7 +1482,7 @@ window.openWD=function(scUID,owner,bal){
   el('wd-btcaddr').value='';
   el('wd-amount').value=bal>0?bal.toFixed(8):'';
   el('wd-fee').value='10';
-  hideMsg('wd-msg');
+  hideMsg('wd-msg');sendReady('wd-btn','Request Withdrawal');
   el('wd-overlay').classList.add('on');
 };
 window.closeWD=function(){el('wd-overlay').classList.remove('on');};
@@ -1569,7 +1572,7 @@ window.openVBTCTx=function(scUID,bal){
   el('vbtc-tx-from-disp').value=selAddr||'';
   el('vbtc-tx-to').value='';
   el('vbtc-tx-amount').value='';
-  hideMsg('vbtc-tx-msg');
+  hideMsg('vbtc-tx-msg');sendReady('vbtc-tx-btn','Send vBTC');
   el('vbtc-tx-overlay').classList.add('on');
 };
 window.closeVBTCTx=function(){el('vbtc-tx-overlay').classList.remove('on');};
@@ -1799,7 +1802,7 @@ window.openShield=function(){
   populateAddrSelect('sh-from');
   el('sh-zfx').value=selZfx||'';
   el('sh-amount').value='';
-  hideMsg('sh-msg');
+  hideMsg('sh-msg');sendReady('sh-btn','Shield');
   el('shield-overlay').classList.add('on');
 };
 window.closeShield=function(){el('shield-overlay').classList.remove('on');};
@@ -1835,7 +1838,7 @@ window.openUnshield=function(){
   populateAddrSelect('ush-to');
   el('ush-amount').value='';
   el('ush-pwd').value='';
-  hideMsg('ush-msg');
+  hideMsg('ush-msg');sendReady('ush-btn','Unshield');
   el('unshield-overlay').classList.add('on');
 };
 window.closeUnshield=function(){el('unshield-overlay').classList.remove('on');};
@@ -1869,7 +1872,7 @@ window.openPrivTransfer=function(){
   el('ptx-to').value='';
   el('ptx-amount').value='';
   el('ptx-pwd').value='';
-  hideMsg('ptx-msg');
+  hideMsg('ptx-msg');sendReady('ptx-btn','Send');
   el('ptx-overlay').classList.add('on');
 };
 window.closePTx=function(){el('ptx-overlay').classList.remove('on');};
@@ -2012,7 +2015,7 @@ window.openShieldVbtc=function(){
   el('shvbtc-zfx').value=selZfx||'';
   populateVbtcScSelect('shvbtc-sc');
   el('shvbtc-amount').value='';
-  hideMsg('shvbtc-msg');
+  hideMsg('shvbtc-msg');sendReady('shvbtc-btn','Shield vBTC');
   el('shvbtc-overlay').classList.add('on');
 };
 window.closeShieldVbtc=function(){el('shvbtc-overlay').classList.remove('on');};
@@ -2052,7 +2055,7 @@ window.openUnshieldVbtc=function(){
   el('ushvbtc-sc').value=selVbtcPrivSc;
   el('ushvbtc-amount').value='';
   el('ushvbtc-pwd').value='';
-  hideMsg('ushvbtc-msg');
+  hideMsg('ushvbtc-msg');sendReady('ushvbtc-btn','Unshield vBTC');
   el('ushvbtc-overlay').classList.add('on');
 };
 window.closeUnshieldVbtc=function(){el('ushvbtc-overlay').classList.remove('on');};
@@ -2092,7 +2095,7 @@ window.openPrivTransferVbtc=function(){
   el('ptxvbtc-sc').value=selVbtcPrivSc;
   el('ptxvbtc-amount').value='';
   el('ptxvbtc-pwd').value='';
-  hideMsg('ptxvbtc-msg');
+  hideMsg('ptxvbtc-msg');sendReady('ptxvbtc-btn','Send vBTC');
   el('ptxvbtc-overlay').classList.add('on');
 };
 window.closePTxVbtc=function(){el('ptxvbtc-overlay').classList.remove('on');};
@@ -2154,7 +2157,10 @@ function fmtBal(n){return n!=null?(+n).toFixed(8):'0.00000000';}
 function fmtTok(n,dec){var d=dec!=null?dec:8;return n!=null?(+n).toFixed(d):'0';}
 
 /* A send this node accepted that no peer took yet (relayed: false): say so, and that it must not be sent again. */
-function relayNote(d){return (d.warning||('Transaction '+(d.hash||'')+' was not yet taken by any peer. This node keeps it in its mempool and sends it again: do not send it again.'))+' Do not send it again: it can still be mined.';}
+function notRelayed(d){return d.relayed===false||d.Relayed===false;}
+function relayNote(d){return (d.warning||d.Warning||('Transaction '+(d.hash||d.Hash||'')+' was not yet taken by any peer. This node keeps it in its mempool and sends it again: do not send it again.'))+' Do not send it again: it can still be mined.';}
+/* A form opened afresh: its button may be off from a send before it that no peer took. */
+function sendReady(id,label){var b=el(id);if(b){b.disabled=false;b.textContent=label;}}
 function showMsg(id,msg,type){
   var e=el(id);e.textContent=msg;e.className='msg '+type+' on';
 }

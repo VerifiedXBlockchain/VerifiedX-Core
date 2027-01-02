@@ -224,9 +224,35 @@ namespace VerifiedXCore.Tests
 
             // As a wallet submits it: Data as the JSON value it is.
             var body = JsonConvert.SerializeObject(recover).Replace(JsonConvert.ToString(recover.Data), recover.Data);
+            using var peers = new PeersTakeEverySend();
             var answer = await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body);
 
             Assert.Contains("\"Result\":\"Success\"", answer);
+            Assert.Equal(Sorted(recover), Pooled());
+        }
+
+        /// <summary>
+        /// A raw Recover() no peer took is answered as the wallet's own is: not as sent, with its hash, and it waits. Peers that said nothing
+        /// may have it: then it is not known whether it reached one. Submitted again once a peer takes it, it is answered as sent.
+        /// </summary>
+        [Theory]
+        [InlineData(2, 0, "was not sent")]
+        [InlineData(1, 1, "It is not known whether")]
+        public async Task ARecoverSubmittedRaw_ThatNoPeerTakes_IsAnsweredAsTheWalletsOwnIs(int refused, int silent, string says)
+        {
+            var recover = Recover(0);
+            var body = JsonConvert.SerializeObject(recover).Replace(JsonConvert.ToString(recover.Data), recover.Data);
+            using var peers = new PeersTakeEverySend(); // and puts back what was asked before
+            TransactionData.HearPeers = _ => Task.FromResult(new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, refused, silent));
+
+            var answer = Newtonsoft.Json.Linq.JObject.Parse(await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body));
+
+            Assert.Equal(("Fail", recover.Hash), ((string)answer["Result"]!, (string)answer["Hash"]!));
+            Assert.Contains(says, (string)answer["Message"]!);
+            Assert.Equal(Sorted(recover), Pooled());
+
+            TransactionData.HearPeers = _ => Task.FromResult(new VerifiedXCore.P2P.P2PClient.RelayAnswers(1, 0, 0));
+            Assert.Contains("\"Result\":\"Success\"", await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body));
             Assert.Equal(Sorted(recover), Pooled());
         }
 
@@ -237,6 +263,7 @@ namespace VerifiedXCore.Tests
         public async Task ARecoverThatWaits_IsAnsweredAsSent_WhenThePoolCanNotBeReadRightAfterItsInsert(bool raw)
         {
             var recover = Recover(0);
+            using var peers = new PeersTakeEverySend();
             MempoolEvictionUtility.BeforeGivingWayForTests = () => throw new IOException("the pool can not be read");
             try
             {

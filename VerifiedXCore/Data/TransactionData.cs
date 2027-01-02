@@ -436,18 +436,28 @@ namespace VerifiedXCore.Data
         /// background sender leaves it false: its transaction waits in the mempool, which sends it again.</param>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit, bool waitForAPeer = false)
         {
-            using (VerifiedXCore.Services.NodeShutdown.BeginSend())
-            {
-                if (!await AddToPool(transaction, oneWaitingPerSender: true))
-                {
-                    var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
-                    return limit == null ? $"{MempoolRefusedPrefix} (it conflicts with one already waiting)." : $"{MempoolRefusedPrefix}: {limit}";
-                }
-                await RecordPooled(transaction, () => RecordOwn(transaction, balanceAddress, debit));
-            }
+            if (await PoolOwnTransaction(transaction, balanceAddress, debit) is { } refused) return refused;
             if (waitForAPeer)
                 return await RelayOwn(transaction, pooled: true) is { } notSent ? NotSentMessage(transaction, notSent) : null;
             await VerifiedXCore.P2P.P2PClient.SendTXMempool(transaction);
+            return null;
+        }
+
+        /// <summary>
+        /// The first half of <see cref="SubmitOwnTransaction"/>: into this node's mempool and, once that has it, its wallet,
+        /// before any peer is asked. Null when it waits there; otherwise why not.
+        /// </summary>
+        /// <param name="alsoRecord">What the caller keeps of a transaction that waits, written with the wallet's record.</param>
+        internal static async Task<string?> PoolOwnTransaction(Transaction transaction, string balanceAddress, decimal debit, Action? alsoRecord = null)
+        {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
+            if (!await AddToPool(transaction, oneWaitingPerSender: true))
+            {
+                var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
+                return limit == null ? $"{MempoolRefusedPrefix} (it conflicts with one already waiting)." : $"{MempoolRefusedPrefix}: {limit}";
+            }
+            if (alsoRecord != null) await RecordPooled(transaction, () => { alsoRecord(); return Task.CompletedTask; });
+            await RecordPooled(transaction, () => RecordOwn(transaction, balanceAddress, debit));
             return null;
         }
 
@@ -512,15 +522,23 @@ namespace VerifiedXCore.Data
         {
             if (!pooled)
             {
-                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false);
-                ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {NotPooledWords}.", "TransactionData.RelayOwn()");
-                return new OwnRelay(false, false, NotPooledWords, NotPooledWords);
+                // Which limit of its sender kept it out, when one did: what the owner can do about it.
+                var why = MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } limit ? $"{NotPooledWords} ({limit.TrimEnd('.')})" : NotPooledWords;
+                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why);
+                ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {why}.", "TransactionData.RelayOwn()");
+                return new OwnRelay(false, false, why, why);
             }
             var answers = await HearPeers(transaction);
             if (answers.NoneTookReason() is not { } noneTook)
+            {
+                NotRelayed.TryRemove(transaction.Hash, out _); // of an earlier send of it
                 return new OwnRelay(true, true, null, null);
-            // Looked at again after the wait: a block may have taken it out of the mempool meanwhile.
-            var stillWaits = GetPool().FindOne(x => x.Hash == transaction.Hash) != null;
+            }
+            // Looked at again after the wait: a block may have taken it out of the mempool meanwhile. One that cannot be looked up
+            // is answered as waiting: it was put there, and told that it was not sent its owner would send a second one.
+            bool stillWaits;
+            try { stillWaits = GetPool().FindOne(x => x.Hash == transaction.Hash) != null; }
+            catch (Exception ex) { stillWaits = true; ErrorLogUtility.LogError($"{transaction.Hash} could not be looked up in the mempool: {ex.Message}", "TransactionData.RelayOwn()"); }
             NoteNotRelayed(transaction.Hash, waitsInMempool: stillWaits, answers, leftTheMempool: !stillWaits);
             ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {(stillWaits ? WaitsHereWords : LeftTheMempoolWords)}.", "TransactionData.RelayOwn()");
             return new OwnRelay(false, stillWaits, null, noneTook);
@@ -534,7 +552,14 @@ namespace VerifiedXCore.Data
         public const string LeftTheMempoolWords = "It is no longer in this node's mempool (a block may have taken it): check the chain before sending it again";
 
         /// <summary>What the API knows of an own transaction no peer took (<see cref="RelayOwnHeard"/>).</summary>
-        public sealed record NotRelayedNote(string Hash, bool WaitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers Answers, bool LeftTheMempool = false);
+        /// <param name="WhyNotPooled">Why this node's own mempool did not take it (it was not sent at all); null when it did.</param>
+        public sealed record NotRelayedNote(string Hash, bool WaitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers Answers, bool LeftTheMempool = false, string? WhyNotPooled = null)
+        {
+            /// <summary>In one word: not sent (its own mempool refused it), or what the peers' answers come to. One that left the
+            /// mempool meanwhile may be in a block, whatever they answered.</summary>
+            public string Status => WaitsInMempool ? Answers.Status : LeftTheMempool ? VerifiedXCore.P2P.P2PClient.RelayAnswers.Unknown : NotSent;
+            public const string NotSent = "NotSent";
+        }
 
         /// <summary>
         /// This node's own transactions no peer took (<see cref="RelayOwnHeard"/>) in the last <see cref="NotRelayedKeptMs"/>,
@@ -546,9 +571,9 @@ namespace VerifiedXCore.Data
         internal const int NotRelayedKept = 1024;
         internal const long NotRelayedKeptMs = 10 * 60 * 1000;
 
-        private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool)
+        private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool, string? whyNotPooled = null)
         {
-            var note = new NotRelayedNote(hash, waitsInMempool, answers, leftTheMempool);
+            var note = new NotRelayedNote(hash, waitsInMempool, answers, leftTheMempool, whyNotPooled);
             NotRelayedAnswer.Note(note);
             var now = Environment.TickCount64;
             NotRelayed[hash] = (note, now);
@@ -601,8 +626,15 @@ namespace VerifiedXCore.Data
         public static async Task<string?> RelayOwnRecover(Transaction transaction)
         {
             var heard = await RelayOwnHeard(transaction, pooled: true);
-            return heard.Relayed ? null : $"{heard.NoneTook}. {WaitsHereWords}";
+            return heard.Relayed ? null : $"{heard.NoneTook}. {(heard.WaitsInMempool ? WaitsHereWords : LeftTheMempoolWords)}";
         }
+
+        /// <summary>What is said of a Recover() no peer took (<see cref="RelayOwnRecover"/>): not sent when each peer refused it,
+        /// none is connected or this node's own mempool refused it; not known when a peer gave no answer.</summary>
+        public static string RecoverNotTakenMessage(Transaction transaction, string why) =>
+            NotRelayedNoteFor(transaction.Hash)?.Status == VerifiedXCore.P2P.P2PClient.RelayAnswers.Unknown
+                ? $"It is not known whether Recover() {transaction.Hash} reached a peer: {why}."
+                : $"Recover() {transaction.Hash} was not sent: {why}.";
 
         /// <param name="oneWaitingPerSender">This node's own transaction: once nonces are enforced it is not put beside another
         /// of its sender's waiting transactions (AccountStateTrei.NonceForOwnTransaction), judged under the admission lock, so

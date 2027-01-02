@@ -907,7 +907,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 s.RequestedAmount,
                 s.ArrivedAmount,
                 s.LockId,
-                s.Error
+                s.LockTxHash,
+                s.Error,
+                // Said of the run's latest transaction while no peer has taken it (as NotRelayedAnswer marks a send's answer).
+                Relayed = s.NotRelayed == null ? (bool?)null : false,
+                RelayStatus = s.NotRelayed?.Status,
+                Warning = s.NotRelayed == null ? null : NotRelayedAnswer.Warning(s.NotRelayed)
             });
         }
 

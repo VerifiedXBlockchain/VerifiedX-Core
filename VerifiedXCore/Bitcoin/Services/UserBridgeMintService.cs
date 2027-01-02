@@ -69,29 +69,32 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!ethOk || ethBal <= 0)
                     return (false, $"Your Base address ({userBaseAddress}) has no ETH for gas. Fund it before bridging.", null, null);
 
-                // Create the VFX bridge lock transaction
-                var lockResult = await VBTCService.CreateBridgeLockTx(scUID, ownerAddress, amount, evmDestination);
+                // Create the VFX bridge lock transaction. Its BridgeLockRecord is saved as soon as this node's mempool has it, before
+                // the peers are asked: it is what holds the amount against a second request.
+                BridgeLockRecord? record = null;
+                var lockResult = await VBTCService.CreateBridgeLockTx(scUID, ownerAddress, amount, evmDestination, pooled: (id, hash) =>
+                {
+                    record = new BridgeLockRecord
+                    {
+                        LockId = id,
+                        SmartContractUID = scUID,
+                        OwnerAddress = ownerAddress,
+                        Amount = amount,
+                        AmountSats = (long)(amount * 100_000_000M),
+                        EvmDestination = evmDestination,
+                        VfxLockTxHash = hash,
+                        Status = BridgeLockStatus.Locked,
+                        CreatedAtUtc = TimeUtil.GetTime(),
+                        MintContract = BaseBridgeService.ContractAddress,
+                    };
+                    BridgeLockRecord.Save(record);
+                    BridgeLockRecord.MarkIfAlreadyApplied(record);
+                });
                 if (!lockResult.Success)
                     return (false, lockResult.TxHashOrError, null, null);
 
                 var lockId = lockResult.LockId;
-
-                // Save BridgeLockRecord immediately on user's node for tracking
-                var record = new BridgeLockRecord
-                {
-                    LockId = lockId,
-                    SmartContractUID = scUID,
-                    OwnerAddress = ownerAddress,
-                    Amount = amount,
-                    AmountSats = (long)(amount * 100_000_000M),
-                    EvmDestination = evmDestination,
-                    VfxLockTxHash = lockResult.TxHashOrError,
-                    Status = BridgeLockStatus.Locked,
-                    CreatedAtUtc = TimeUtil.GetTime(),
-                    MintContract = BaseBridgeService.ContractAddress,
-                };
-                BridgeLockRecord.Save(record);
-                BridgeLockRecord.MarkIfAlreadyApplied(record);
+                BridgeLockRecord.MarkIfAlreadyApplied(record!); // mined while the peers were asked
 
                 // Fire and forget: background task to wait for confirmation, collect sigs, submit mint
                 var mintAfterLock = MintAfterLockForTests ?? WaitCollectAndMint;
@@ -99,7 +102,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     try
                     {
-                        await mintAfterLock(record, ownerAddress, userBaseAddress);
+                        await mintAfterLock(BridgeLockRecord.GetByLockId(lockId) ?? record!, ownerAddress, userBaseAddress);
                     }
                     catch (Exception ex)
                     {
@@ -960,18 +963,19 @@ namespace VerifiedXCore.Bitcoin.Services
                     // Re-create and broadcast the VFX bridge lock TX with the same lock ID
                     var lockResult = await VBTCService.CreateBridgeLockTx(
                         record.SmartContractUID, ownerAddress, record.Amount, record.EvmDestination,
-                        lockIdOverride: lockId);
+                        lockIdOverride: lockId, pooled: (_, hash) =>
+                        {
+                            // Update the local record with the new TX hash
+                            record.VfxLockTxHash = hash;
+                            record.VfxLockConfirmedOnChain = false;
+                            record.Status = BridgeLockStatus.Locked;
+                            record.ErrorMessage = null;
+                            BridgeLockRecord.Save(record);
+                            BridgeLockRecord.MarkIfAlreadyApplied(record);
+                        });
 
                     if (!lockResult.Success)
                         return (false, $"Failed to re-create lock TX: {lockResult.TxHashOrError}", null);
-
-                    // Update the local record with the new TX hash
-                    record.VfxLockTxHash = lockResult.TxHashOrError;
-                    record.VfxLockConfirmedOnChain = false;
-                    record.Status = BridgeLockStatus.Locked;
-                    record.ErrorMessage = null;
-                    BridgeLockRecord.Save(record);
-                    BridgeLockRecord.MarkIfAlreadyApplied(record);
                     HolderRetries(lockId);
 
                     LogUtility.Log($"[UserBridgeMint] ForceRetry CaseB: Lock TX re-broadcast for {lockId}, newTxHash={lockResult.TxHashOrError}",

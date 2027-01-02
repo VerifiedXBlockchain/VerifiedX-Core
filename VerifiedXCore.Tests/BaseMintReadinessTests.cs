@@ -405,6 +405,50 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
         }
 
+        /// <summary>
+        /// Two requests for one balance: the second comes while the first, which takes all of it, waits for its peers. The first already counts,
+        /// so the second is refused. Both were answered as made, and only one of them could be mined.
+        /// </summary>
+        [Fact]
+        public async Task ASecondBridgeOfTheSameBalance_WhileTheFirstWaitsForItsPeers_IsRefused()
+        {
+            var asked = new SemaphoreSlim(0);
+            var answerNow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TransactionData.HearPeers = async _ => { asked.Release(); await answerNow.Task; return new P2PClient.RelayAnswers(1, 0, 0); };
+            async Task<JObject> Bridge(decimal amount) => JObject.Parse(await new VBTCController().BridgeToBase(new VBTCBridgeLockPayload
+            {
+                SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = amount, EvmDestination = "0x" + new string('3', 40),
+            }));
+
+            var first = Bridge(0.7M);
+            Assert.True(await asked.WaitAsync(TimeSpan.FromSeconds(20)), first.IsCompleted ? (await first).ToString() : "the first lock asked no peer");
+            var second = await Bridge(0.7M);
+
+            Assert.False(second.Value<bool>("Success"), second.ToString());
+            Assert.Contains("Insufficient", second.Value<string>("Message"));
+            Assert.False(first.IsCompleted);
+            answerNow.SetResult();
+            Assert.True((await first).Value<bool>("Success"), first.Result.ToString());
+            Assert.Equal(1, Pooled());
+            Assert.Equal(0.7M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
+        }
+
+        /// <summary>The same for two that read the balance at the same moment: one is made, one is refused, whichever comes first.</summary>
+        [Fact]
+        public async Task TwoBridgesOfTheSameBalance_AtTheSameMoment_MakeOneLock()
+        {
+            TransactionData.HearPeers = async _ => { await Task.Delay(300); return new P2PClient.RelayAnswers(0, 1, 0); };
+            var answers = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => VBTCService.CreateBridgeLockTx(Vault, _holder.Address, 0.7M, "0x" + new string('3', 40),
+                pooled: (lockId, hash) => BridgeLockRecord.Save(new BridgeLockRecord
+                {
+                    LockId = lockId, SmartContractUID = Vault, OwnerAddress = _holder.Address, Amount = 0.7M, AmountSats = 70_000_000, EvmDestination = "0x" + new string('3', 40), VfxLockTxHash = hash,
+                })))));
+
+            Assert.Single(answers, a => a.Success);
+            Assert.All(answers.Where(a => !a.Success), a => Assert.Contains("Insufficient balance", a.TxHashOrError));
+            Assert.Equal(1, Pooled());
+        }
+
         // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────
 
         /// <summary>

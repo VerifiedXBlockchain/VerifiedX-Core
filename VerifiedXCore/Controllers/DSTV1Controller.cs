@@ -1496,6 +1496,13 @@ namespace VerifiedXCore.Controllers
                 if(singleListing == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Could not find listing: {listingId}" });
 
+                if (!singleListing.IsSaleComplete && !string.IsNullOrEmpty(singleListing.SaleTXHash) && AuctionEngine.SettleWaitingSale(singleListing) == AuctionEngine.WaitingSale.Waits)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = $"The sale transaction {singleListing.SaleTXHash} still waits in this node's mempool, which sends it to the peers again. It is not made a second time. ListingId: {listingId}", Hash = singleListing.SaleTXHash });
+
+                // A sale that failed without a transaction used to be stored as complete as well.
+                if (singleListing.SaleHasFailed && !singleListing.IsSaleTXSent)
+                    singleListing.IsSaleComplete = false;
+
                 if (singleListing.IsSaleComplete)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"This listing has already completed its sale! ListingId: {listingId}" });
 

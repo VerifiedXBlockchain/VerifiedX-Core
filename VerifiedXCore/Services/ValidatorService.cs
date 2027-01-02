@@ -217,6 +217,25 @@ namespace VerifiedXCore.Services
             catch { /* best-effort */ }
         }
 
+        private static bool ExitWaits(string address) =>
+            TransactionData.GetPool()?.FindOne(x => x.FromAddress == address && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) != null;
+
+        /// <summary>The operator starts validating: this node announces the validator again, at once, or after the exit it sent before, while that one still waits to be mined.</summary>
+        internal static void ValidatingAgain() => (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (ExitWaits(Globals.ValidatorAddress), true);
+
+        /// <summary>
+        /// Whether this node does not announce its validator because it sent its exit. For good, until validating is started
+        /// again; then only while that exit still waits to be mined: an announcement beside it takes its nonce, and the
+        /// heartbeat loop announces the validator once it is out of the way.
+        /// </summary>
+        internal static bool KeepsQuietAfterExit()
+        {
+            if (!Globals.ValidatorExitSent) return false;
+            if (!Globals.ValidatorStartedAfterExit || ExitWaits(Globals.ValidatorAddress)) return true;
+            Globals.ValidatorExitSent = false;
+            return false;
+        }
+
         /// <summary>
         /// Removes stale validator lifecycle TXs from the mempool on startup.
         /// When a validator restarts, old heartbeat/register TXs may still be in the mempool.
@@ -232,7 +251,8 @@ namespace VerifiedXCore.Services
                 // An exit waiting from before the restart is kept, not cleaned: the operator asked for it, and its send may have
                 // waited for its peers' answers when the node stopped. The node does not announce the validator again while it
                 // waits (Globals.ValidatorExitSent), as it would not have before the restart.
-                if (mempool.FindOne(x => x.FromAddress == Globals.ValidatorAddress && x.TransactionType == TransactionType.VBTC_V2_VALIDATOR_EXIT) != null)
+                // Started again by its operator it is quiet only until then (KeepsQuietAfterExit).
+                if (ExitWaits(Globals.ValidatorAddress))
                     Globals.ValidatorExitSent = true;
                 var staleTxTypes = new[]
                 {
@@ -267,6 +287,14 @@ namespace VerifiedXCore.Services
         {
             try
             {
+                // Its exit waits, or it was sent and nobody started validating again: a registration or heartbeat mined after it
+                // would undo it and resume the bond.
+                if (KeepsQuietAfterExit())
+                {
+                    LogUtility.Log("vBTC V2 registration not sent: this validator's exit was sent.", "ValidatorService.SendVBTCV2RegistrationTx()");
+                    return;
+                }
+
                 // A validator whose FROST library has not passed its check neither registers nor reactivates: peers would
                 // pick it for ceremonies it cannot take part in (FrostLibraryGate). This runs once at startup, so it waits
                 // for the check, which runs alongside.
@@ -1113,7 +1141,7 @@ namespace VerifiedXCore.Services
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;
-                        Globals.ValidatorExitSent = false; // validating again: announce as usual
+                        ValidatingAgain(); // announce as usual
 
                         output = "Account found and activated as a validator! Thank you for service to the network!";
 
@@ -1194,7 +1222,7 @@ namespace VerifiedXCore.Services
                     return (false, $"The exit of {address} was not added to this node's mempool: an exit or another of its transactions is probably waiting to be mined; send it again once that one is mined.");
                 // From here this node does not announce the validator again (see Globals.ValidatorExitSent). Set once
                 // the exit is in the pool: set before, a failure there left the node silent and not exited.
-                if (address == Globals.ValidatorAddress) Globals.ValidatorExitSent = true;
+                if (address == Globals.ValidatorAddress) (Globals.ValidatorExitSent, Globals.ValidatorStartedAfterExit) = (true, false);
                 // A pooled exit is answered as sent whatever the peers answer (TransactionData.RelayOwn): the node stops, as
                 // it did before (ExitValidator); the API marks the answer when no peer took it yet.
                 await TransactionData.RelayOwn(exitTx, pooled: true);
@@ -1854,7 +1882,7 @@ namespace VerifiedXCore.Services
 
                         Globals.ValidatorAddress = validator.Address;
                         Globals.ValidatorPublicKey = account.PublicKey;
-                        Globals.ValidatorExitSent = false; // validating again: announce as usual
+                        ValidatingAgain(); // announce as usual
 
                         output = "Account found and activated as a validator! Thank you for service to the network!";
 

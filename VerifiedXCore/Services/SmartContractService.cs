@@ -264,7 +264,32 @@ namespace VerifiedXCore.Services
         #endregion
 
         #region TransferSmartContract
-        public static async Task TransferSmartContract(SmartContractMain scMain, string toAddress, BeaconNodeInfo? beaconNodeInfo, string md5List = "NA", string backupURL = "", bool isReserveAccount = false, PrivateKey? reserveAccountKey = null, int unlockTime = 0, TransactionType txType = TransactionType.NFT_TX)
+        /// <summary>How long a route waits for a contract's files to reach the beacon before it answers that they are still on their way.</summary>
+        internal static TimeSpan UploadPatience = TimeSpan.FromSeconds(20);
+
+        /// <summary>
+        /// For a route that answers a transfer whose files go to a beacon first: runs <paramref name="send"/>, which is handed
+        /// what to call once the files are up, and waits for what came of it, so the route answers what was sent and not what it
+        /// hopes for. Null when the files are still on their way after <see cref="UploadPatience"/>, or when this node begins to
+        /// exit: nothing is sent yet then, and it goes on without the route.
+        /// </summary>
+        internal static async Task<(Transaction? Tx, string? Why)?> SentOrUploading(Func<Action, Task<(Transaction? Tx, string? Why)>> send)
+        {
+            var uploaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sending = send(() => uploaded.TrySetResult());
+            await Task.WhenAny(sending, uploaded.Task, NodeShutdown.Begins, Task.Delay(UploadPatience));
+            if (!sending.IsCompleted && !uploaded.Task.IsCompleted) return null;
+            return await sending;
+        }
+
+        /// <summary>What a route says of a transfer whose files are still on their way to the beacon (<see cref="SentOrUploading"/>).</summary>
+        internal const string StillUploadingWords = "The transfer has started but is not sent yet: its files are still being uploaded. Its transaction appears in this wallet once it is made: look there, and in this node's log, before starting it again.";
+        /// <summary>Its RelayStatus (see NotRelayedAnswer).</summary>
+        internal const string UploadingStatus = "Uploading";
+
+        /// <summary>Makes a contract's transfer and sends it. The transaction, once it was sent; otherwise why it was not.</summary>
+        /// <param name="uploaded">Called once its files are at the beacon, or none has to go there.</param>
+        public static async Task<(Transaction? Tx, string? Why)> TransferSmartContract(SmartContractMain scMain, string toAddress, BeaconNodeInfo? beaconNodeInfo, string md5List = "NA", string backupURL = "", bool isReserveAccount = false, PrivateKey? reserveAccountKey = null, int unlockTime = 0, TransactionType txType = TransactionType.NFT_TX, Action? uploaded = null)
         {
             var scTx = new Transaction();
             try
@@ -273,7 +298,7 @@ namespace VerifiedXCore.Services
                 if(aqDB == null)
                 {
                     SCLogUtility.Log($"AssetQueue DB was null.", "SmartContractService.TransferSmartContract()");
-                    return;
+                    return (null, "The transfer was not sent: this node's asset queue could not be read.");
                 }
 
                 var aq = aqDB.Query().Where(x => x.SmartContractUID == scMain.SmartContractUID && x.AssetTransferType == AssetQueue.TransferType.Upload && x.IsComplete != true).FirstOrDefault();
@@ -297,6 +322,7 @@ namespace VerifiedXCore.Services
 
                     SCLogUtility.Log($"SC Asset Transfer Done for: {scMain.SmartContractUID}.", "SCV1Controller.TransferSmartContract()");
                 }
+                uploaded?.Invoke();
                 if (beaconSendFinalResult)
                 {
                     var scst = SmartContractStateTrei.GetSmartContractState(scMain.SmartContractUID);
@@ -306,7 +332,7 @@ namespace VerifiedXCore.Services
                         if (aq != null)
                             aqDB.DeleteSafe(aq.Id);
                         SCLogUtility.Log($"Failed to find SC Locally. SCUID: {scMain.SmartContractUID}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, $"The transfer was not sent: smart contract {scMain.SmartContractUID} was not found on chain.");
                     }
 
                     toAddress = toAddress.Replace(" ", "");
@@ -318,7 +344,7 @@ namespace VerifiedXCore.Services
                         if (aq != null)
                             aqDB.DeleteSafe(aq.Id);
                         SCLogUtility.Log($"Minter address not found. SCUID: {scMain.SmartContractUID}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, $"The transfer was not sent: the contract's owner {scst.OwnerAddress} is not in this wallet.");
                     }
                     var fromAddress = !isReserveAccount ? account?.Address : rAccount?.Address;
                     var publicKey = !isReserveAccount ? account?.PublicKey : rAccount?.PublicKey;
@@ -367,7 +393,7 @@ namespace VerifiedXCore.Services
                         scTx.TransactionStatus = TransactionStatus.Failed;
                         await TransactionData.AddTxToWallet(scTx, true);
                         SCLogUtility.Log($"Balance insufficient. SCUID: {scMain.SmartContractUID}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, $"The transfer was not sent: {fromAddress} has {senderBalance} VFX and the transfer takes {scTx.Amount + scTx.Fee} VFX.");
                     }
 
                     //BigInteger b1 = BigInteger.Parse(account.GetKey, NumberStyles.AllowHexSpecifier);//converts hex private key into big int.
@@ -380,7 +406,7 @@ namespace VerifiedXCore.Services
                         scTx.TransactionStatus = TransactionStatus.Failed;
                         await TransactionData.AddTxToWallet(scTx, true);
                         SCLogUtility.Log($"Private key was null for account {fromAddress}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, $"The transfer was not sent: this wallet has no private key for {fromAddress}.");
                     }
 
                     var txHash = scTx.Hash;
@@ -392,7 +418,7 @@ namespace VerifiedXCore.Services
                         scTx.TransactionStatus = TransactionStatus.Failed;
                         await TransactionData.AddTxToWallet(scTx, true);
                         SCLogUtility.Log($"TX Signature Failed. SCUID: {scMain.SmartContractUID}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, "The transfer was not sent: it could not be signed.");
                     }
 
                     scTx.Signature = signature; //sigScript  = signature + '.' (this is a split char) + pubKey in Base58 format
@@ -419,18 +445,20 @@ namespace VerifiedXCore.Services
                             notSent = await WalletService.SendReserveTransaction(scTx, rAccount, true);
                         }
                         
+                        // Nothing was sent, so nothing completes the upload that is queued: left there it would refuse the next transfer.
+                        if (notSent != null && aq != null)
+                            aqDB.DeleteSafe(aq.Id);
                         SCLogUtility.Log(notSent == null ? $"TX Success. SCUID: {scMain.SmartContractUID}" : TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.TransferSmartContract()");
-                        return;
+                        return notSent == null ? (scTx, null) : (null, TransactionData.NotSentMessage(scTx, notSent));
                     }
                     else
                     {
                         if (aq != null)
                             aqDB.DeleteSafe(aq.Id);
-                        var output = "Fail! Transaction Verify has failed.";
                         scTx.TransactionStatus = TransactionStatus.Failed;
                         await TransactionData.AddTxToWallet(scTx, true);
                         SCLogUtility.Log($"Error Transfer Failed TX Verify: {scMain.SmartContractUID}. Result: {result.Item2}", "SmartContractService.TransferSmartContract()");
-                        return;
+                        return (null, $"The transfer was not sent: {result.Item2}");
                     }
                 
                 }
@@ -439,6 +467,7 @@ namespace VerifiedXCore.Services
                     if (aq != null)
                         aqDB.DeleteSafe(aq.Id);
                     SCLogUtility.Log($"Failed to upload to Beacon - TX terminated. Data: scUID: {scMain.SmartContractUID} | toAddres: {toAddress} | Locator: {beaconNodeInfo?.Beacons.BeaconLocator ?? "NA"} | MD5List: {md5List} | backupURL: {backupURL}", "SCV1Controller.TransferNFT()");
+                    return (null, "The transfer was not sent: its files could not be uploaded to the beacon.");
                 }
             }
             catch (Exception ex)
@@ -447,7 +476,7 @@ namespace VerifiedXCore.Services
                 if (aqDB == null)
                 {
                     SCLogUtility.Log($"AssetQueue DB was null.", "SmartContractService.TransferSmartContract()");
-                    return;
+                    return (null, "The transfer was not sent: this node's asset queue could not be read.");
                 }
 
                 var aq = aqDB.Query().Where(x => x.SmartContractUID == scMain.SmartContractUID && x.AssetTransferType == AssetQueue.TransferType.Upload && x.IsComplete != true).FirstOrDefault();
@@ -472,13 +501,16 @@ namespace VerifiedXCore.Services
                     aqDB.DeleteSafe(aq.Id);
                 await TransactionData.AddTxToWallet(scTx, true);
                 SCLogUtility.Log($"Error Transferring Smart Contract: {ex.ToString()}", "SmartContractService.TransferSmartContract()");
+                return (null, $"The transfer was not sent: {ApiErrorText.For(ex)}");
             }
         }
 
         #endregion
 
         #region Start Transfer Sale
-        public static async Task<Transaction?> StartTransferSaleSmartContractTX(SmartContractMain scMain, string scUID, string toAddress, decimal amountSoldFor, string purchaseKey, BeaconNodeInfo beaconNodeInfo, string md5List = "NA", string backupURL = "")
+        /// <summary>Makes the transaction that starts a sale and sends it. The transaction, once it was sent; otherwise why it was not.</summary>
+        /// <param name="uploaded">Called once its files are at the beacon, or none has to go there.</param>
+        public static async Task<(Transaction? Tx, string? Why)> StartTransferSaleSmartContractTX(SmartContractMain scMain, string scUID, string toAddress, decimal amountSoldFor, string purchaseKey, BeaconNodeInfo beaconNodeInfo, string md5List = "NA", string backupURL = "", Action? uploaded = null)
         {
             Transaction? scTx = null;
 
@@ -486,16 +518,16 @@ namespace VerifiedXCore.Services
 
             SCLogUtility.Log("1", "SmartContractService.StartSaleSmartContractTX");
 
-            if (smartContractStateTrei == null) return null;
+            if (smartContractStateTrei == null) return NotStarted($"smart contract {scUID} was not found on chain");
 
             SCLogUtility.Log("2", "SmartContractService.StartSaleSmartContractTX");
 
-            if (scMain == null) return null;
+            if (scMain == null) return NotStarted("the contract is not in this wallet");
 
             SCLogUtility.Log("3", "SmartContractService.StartSaleSmartContractTX");
 
             var account = AccountData.GetSingleAccount(smartContractStateTrei.OwnerAddress);
-            if (account == null) return null;//Owner address not found.
+            if (account == null) return NotStarted($"the contract's owner {smartContractStateTrei.OwnerAddress} is not in this wallet");//Owner address not found.
 
             SCLogUtility.Log("4", "SmartContractService.StartSaleSmartContractTX");
 
@@ -522,16 +554,16 @@ namespace VerifiedXCore.Services
             var senderBalance = AccountStateTrei.GetAccountBalance(account.Address);
 
             SCLogUtility.Log("5", "SmartContractService.StartSaleSmartContractTX");
-            if ((scTx.Amount + scTx.Fee) > senderBalance) return null;//balance insufficient
+            if ((scTx.Amount + scTx.Fee) > senderBalance) return NotStarted($"{account.Address} has {senderBalance} VFX and it takes {scTx.Amount + scTx.Fee} VFX");//balance insufficient
             SCLogUtility.Log("6", "SmartContractService.StartSaleSmartContractTX");
             var privateKey = account.GetPrivKey;
 
-            if (privateKey == null) return null;
+            if (privateKey == null) return NotStarted($"this wallet has no private key for {account.Address}");
 
             SCLogUtility.Log("7", "SmartContractService.StartSaleSmartContractTX");
             var txHash = scTx.Hash;
             var signature = SignatureService.CreateSignature(txHash, privateKey, account.PublicKey);
-            if (signature == "ERROR") return null; //TX sig failed
+            if (signature == "ERROR") return NotStarted("it could not be signed"); //TX sig failed
             SCLogUtility.Log("8", "SmartContractService.StartSaleSmartContractTX");
             scTx.Signature = signature;
 
@@ -548,14 +580,14 @@ namespace VerifiedXCore.Services
                 if (!result.Item1)
                     SCLogUtility.Log($"Failed TX Verify. Reason: {result.Item2}", "SmartContractService.StartSaleSmartContractTX");
 
-                if (!result.Item1) return null;
+                if (!result.Item1) return NotStarted(result.Item2);
 
                 SCLogUtility.Log("9", "SmartContractService.StartSaleSmartContractTX");
 
                 if (!Globals.Beacons.Any())
                 {
                     SCLogUtility.Log("Error - You do not have any beacons stored.", "SmartContratService.StartSaleSmartContractTX()");
-                    return null;
+                    return NotStarted("you do not have any beacons stored");
                 }
                 else
                 {
@@ -604,37 +636,51 @@ namespace VerifiedXCore.Services
                                 SCLogUtility.Log($"NFT Asset Transfer Done for: {scMain.SmartContractUID}.", "SCV1Controller.TransferNFT()");
                             }
 
+                            uploaded?.Invoke();
                             if (beaconSendFinalResult)
                             {
                                 scTx.TransactionStatus = TransactionStatus.Pending;
 
-                                await WalletService.SendTransaction(scTx, account);
+                                if (await WalletService.SendTransaction(scTx, account) is { } notSent)
+                                {
+                                    DropQueuedUpload(scMain.SmartContractUID);
+                                    return (null, TransactionData.NotSentMessage(scTx, notSent));
+                                }
 
-                                return scTx;
+                                return (scTx, null);
                             }
                             else
                             {
                                 SCLogUtility.Log($"Failed to upload to Beacon - TX terminated. Data: scUID: {scMain.SmartContractUID} | toAddres: {toAddress} | Locator: {beaconNodeInfo.Beacons.BeaconLocator} | MD5List: {md5List}", "SmartContractService.StartSaleSmartContractTX()");
-                                return null;
+                                DropQueuedUpload(scMain.SmartContractUID);
+                                return NotStarted("its files could not be uploaded to the beacon");
                             }
                         }
                         else
                         {
                             SCLogUtility.Log($"Failed to add upload to Asset Queue - TX terminated. Data: scUID: {scMain.SmartContractUID} | toAddres: {toAddress} | Locator: {beaconNodeInfo.Beacons.BeaconLocator} | MD5List: {md5List}", "SmartContratService.StartSaleSmartContractTX()");
-                            return null;
+                            return NotStarted("its upload could not be queued (another transfer of this contract may still be uploading)");
                         }
                     }
                     else
                     {
                         SCLogUtility.Log($"Beacon upload failed. Result was : {burResult}", "SmartContratService.StartSaleSmartContractTX()");
+                        return NotStarted("the beacon did not take the request to upload its files");
                     }
                 }
             }
-            catch { SCLogUtility.Log("10", "SmartContractService.StartSaleSmartContractTX"); }
-            SCLogUtility.Log("11", "SmartContractService.StartSaleSmartContractTX");
+            catch (Exception ex)
+            {
+                SCLogUtility.Log($"The sale of {scUID} was not started: {ex}", "SmartContractService.StartSaleSmartContractTX");
+                return NotStarted(ApiErrorText.For(ex));
+            }
 
-            return null;
+            static (Transaction?, string?) NotStarted(string why) => (null, $"The sale was not started: {why.TrimEnd('.')}.");
         }
+
+        /// <summary>Takes a contract's queued upload out: nothing was sent, so nothing completes it, and left there it would refuse the next transfer.</summary>
+        private static void DropQueuedUpload(string scUID) =>
+            AssetQueue.GetAssetQueue()?.DeleteManySafe(x => x.SmartContractUID == scUID && x.AssetTransferType == AssetQueue.TransferType.Upload && x.IsComplete != true);
         #endregion
 
         #region Complete Transfer Sale
@@ -1631,13 +1677,26 @@ namespace VerifiedXCore.Services
                             {
                                 scTx.TransactionStatus = TransactionStatus.Pending;
 
-                                await WalletService.SendTransaction(scTx, account);
-
-                                if(listing != null)
+                                // Recorded as sent once it waits in this node's mempool, so no second one is made beside it, and as
+                                // complete only when a peer took it. One no peer took is settled later, when it is mined or has left
+                                // the mempool (AuctionEngine.SettleWaitingSales).
+                                var notSent = await WalletService.SendTransaction(scTx, account, pooled: () =>
                                 {
+                                    if (listing == null) return;
                                     listing.IsSaleTXSent = true;
-                                    listing.IsSaleComplete = true;
                                     listing.SaleTXHash = scTx.Hash;
+                                    _ = Listing.SaveListing(listing);
+                                });
+                                if (notSent != null)
+                                {
+                                    // Nothing was sent: the listing stays as it is, and the shop makes the sale again.
+                                    DropQueuedUpload(scMain.SmartContractUID);
+                                    SCLogUtility.Log(TransactionData.NotSentMessage(scTx, notSent), "SmartContractService.StartSaleSmartContractTX()");
+                                    return null;
+                                }
+                                if (listing != null && TransactionData.NotRelayedNoteFor(scTx.Hash) == null)
+                                {
+                                    listing.IsSaleComplete = true;
                                     _ = Listing.SaveListing(listing);
                                 }
 
@@ -1646,6 +1705,7 @@ namespace VerifiedXCore.Services
                             else
                             {
                                 SCLogUtility.Log($"Failed to upload to Beacon - TX terminated. Data: scUID: {scMain.SmartContractUID} | toAddres: {toAddress} | Locator: {connectedBeacon.Beacons.BeaconLocator} | MD5List: {md5List}", "SmartContractService.StartSaleSmartContractTX()");
+                                DropQueuedUpload(scMain.SmartContractUID);
                                 return null;
                             }
                         }
@@ -1665,8 +1725,7 @@ namespace VerifiedXCore.Services
             SCLogUtility.Log("11", "SmartContractService.StartSaleSmartContractTX");
             if (listing != null)
             {
-                listing.SaleHasFailed = true;
-                listing.IsSaleComplete = true;
+                listing.SaleHasFailed = true; // not complete: RetrySale takes it up again
                 _ = Listing.SaveListing(listing);
             }
             return null;
