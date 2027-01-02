@@ -57,7 +57,6 @@ namespace VerifiedXCore.Models
         /// <summary>It goes out to the peers now, for the first time or again.</summary>
         internal static void Sending(Transaction tx) => Write(tx.Hash, () =>
         {
-            Prune();
             var row = Of(tx.Hash) ?? New(tx);
             row.MayHaveReached |= row.Asking; // an earlier send of it whose answers were not heard
             (row.Asking, row.WhyNotSent) = (true, null);
@@ -110,7 +109,14 @@ namespace VerifiedXCore.Models
             if (string.IsNullOrEmpty(hash)) return;
             using var unit = DbBackgroundWork.Enter();
             if (!unit.Entered) return; // the stores are being closed
-            try { lock (_write) if (change() is { } row) Rows().Upsert(row); }
+            try
+            {
+                lock (_write)
+                {
+                    Prune(); // whichever way a row is written: a node that only refuses its sends keeps them no longer either
+                    if (change() is { } row) Rows().Upsert(row);
+                }
+            }
             catch (Exception ex) { ErrorLogUtility.LogError($"The record of the send of {hash} could not be kept: {ex.Message}", "SendRecord.Write()"); }
         }
     }

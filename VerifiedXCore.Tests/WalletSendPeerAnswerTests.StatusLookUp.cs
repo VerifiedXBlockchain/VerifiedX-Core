@@ -151,15 +151,21 @@ namespace VerifiedXCore.Tests
             await Says("TakenByPeers", taken, "no longer waits", "Do not make another while a block can still take it");
         }
 
-        /// <summary>One this node's own mempool refused is "not sent", with the reason, after a restart too. Once it is sent after all it is not any more, and a refusal later takes nothing back.</summary>
-        [Fact]
-        public async Task OneMadeAndNotSent_IsSaidToBe_UntilItIsSent()
+        /// <summary>As many of the sender's wait as the mempool takes of one address: it refuses the next.</summary>
+        private void NoRoomForAnother()
         {
             TransactionData.GetPool().InsertBulkSafe(Enumerable.Range(0, 200).Select(i => new Transaction
             {
                 Hash = $"waiting{i}", FromAddress = _sender.Address, ToAddress = _recipient, Nonce = 1_000 + i, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), TransactionRating = TransactionRating.A, Signature = "x", Data = "",
             }));
             MempoolEvictionUtility.InvalidateAdmissionStats();
+        }
+
+        /// <summary>One this node's own mempool refused is "not sent", with the reason, after a restart too. Once it is sent after all it is not any more, and a refusal later takes nothing back.</summary>
+        [Fact]
+        public async Task OneMadeAndNotSent_IsSaidToBe_UntilItIsSent()
+        {
+            NoRoomForAnother();
             var tx = SignedTransfer();
             Assert.NotNull(await TransactionData.SendOwn(tx, _sender.Address, tx.Fee + tx.Amount));
             await Says("NotSent", tx.Hash, "not sent to anybody: this node's mempool did not take it");
@@ -192,9 +198,11 @@ namespace VerifiedXCore.Tests
             Assert.True((bool)(await Says("Unknown", tx.Hash, "It waits in this node's mempool", "no record of sending it itself"))["Success"]!);
         }
 
-        /// <summary>A record goes after a month; the ones since stay.</summary>
-        [Fact]
-        public async Task TheRecords_AreKeptForAMonth()
+        /// <summary>A record goes after a month; the ones since stay. Also on a node that from then on only refuses what it is to send.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheRecords_AreKeptForAMonth(bool refusedSince)
         {
             var old = await With(new P2PClient.RelayAnswers(1, 0, 0), () => Sent(raw: true));
             var row = SendRecord.Of(old)!;
@@ -203,9 +211,11 @@ namespace VerifiedXCore.Tests
             TransactionData.GetPool().DeleteAllSafe();
             SendRecord.PruneAgainForTests();
             ToAnother();
-            var next = await With(new P2PClient.RelayAnswers(1, 0, 0), () => Sent(raw: false));
+            var tx = SignedTransfer();
+            if (refusedSince) NoRoomForAnother();
+            Assert.Equal(refusedSince, await With(new P2PClient.RelayAnswers(1, 0, 0), () => TransactionData.SendOwn(tx, _sender.Address, tx.Fee + tx.Amount)) != null);
             Assert.Null(SendRecord.Of(old));
-            Assert.NotNull(SendRecord.Of(next));
+            Assert.Equal(refusedSince, SendRecord.Of(tx.Hash)!.WhyNotSent != null);
         }
 
         /// <summary>A record that cannot be written is not in the way of the send, nor of its answer.</summary>
