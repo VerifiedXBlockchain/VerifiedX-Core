@@ -106,10 +106,11 @@ namespace VerifiedXCore.Services
 			RefusesUnlock(typed) ? AsAnAddressCarriedIt(typed).FirstOrDefault(IsWalletPassword) ?? typed : typed;
 
 		/// <summary>
-		/// What arrived of a password in a web address. Sent as typed, it ended at the first # or ?, a slash at an end was dropped
-		/// (one in the middle matched no route, so nothing was encrypted) and %41 arrived as A. The desktop wallet also wrote a %xx
-		/// that is no text in capitals. Sent percent-encoded, / arrived as %2F and, from some encoders, a space as +; an encoder that
-		/// leaves # and ? alone lost what follows them. An address ends at 8,192 characters, so nothing longer ever arrived.
+		/// What arrived of a password in a web address. Sent as typed, it ended at the first # or ?, a slash at an end was dropped and
+		/// %41 arrived as A. (A slash in the middle matched no route, so nothing was encrypted, unless it began a /. or a /../: those are
+		/// not tried here.) The desktop wallet also wrote a %xx that is no text in capitals. Sent percent-encoded, / arrived as %2F and,
+		/// from some encoders, a space as +; an encoder that leaves # and ? alone lost what follows them. An address ends at 8,192
+		/// characters, so nothing longer ever arrived.
 		/// </summary>
 		internal static IEnumerable<string> AsAnAddressCarriedIt(string typed)
 		{
