@@ -30,7 +30,7 @@ namespace VerifiedXCore.Services
 
         private sealed class BlockNotes
         {
-            public long Height, Time;
+            public long Height;
             public string Hash = "";
             public bool InFull;
             /// <summary>The block's Recover()s this node follows: whether the reserve is this wallet's, and the time of the recovery signature.</summary>
@@ -55,7 +55,7 @@ namespace VerifiedXCore.Services
             _block = null;
             try
             {
-                var notes = new BlockNotes { Height = block.Height, Time = block.Timestamp, Hash = block.Hash ?? "" };
+                var notes = new BlockNotes { Height = block.Height, Hash = block.Hash ?? "" };
                 foreach (var tx in block.Transactions ?? Enumerable.Empty<Transaction>())
                 {
                     if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Hash) || !SameBlockDebitGuard.IsReserveRecover(tx, block.Height)) continue;
@@ -132,7 +132,7 @@ namespace VerifiedXCore.Services
             if (hash == null) return; // not followed
             if (notes.Hash != null)
             {
-                RecoveryReceipt.InBlock(hash, notes.Reserve, notes.Recovery, block.Height, block.Hash, notes.SignedAt, notes.OwnReserve, NonceOrNone(notes.Reserve), block.Time);
+                RecoveryReceipt.InBlock(hash, notes.Reserve, notes.Recovery, block.Height, block.Hash, notes.SignedAt, notes.OwnReserve, NonceOrNone(notes.Reserve));
                 if (RecoveryReceipt.Of(hash) == null) return; // an old block applied again: later ones are kept
             }
             else RecoveryReceipt.HeldUp(hash, notes.HeldUpBy);
@@ -223,8 +223,11 @@ namespace VerifiedXCore.Services
             var noted = rows.Find(r => r.Height > 0);
             // One that no block is known to have taken is the latest only when it was signed after those that were, and could still be or may have been.
             var sent = chain?.Open == true ? null : rows.Find(r => r.Height == 0 && (!Dead(r) || MayBeTaken(r, rows)) && r.SignedAt > (noted?.SignedAt ?? 0));
-            // Where a block took another after it was sent, what moved is in that one's receipt: this one is mentioned there, unless a block took it too.
-            if (sent != null && sent.SignedAt > (chain?.Timestamp ?? 0) && (noted?.TakenSince(sent) != true || TakenUnnoted(sent))) return View(sent, page, rows);
+            // Where a block took another after it was sent, what moved is in that one's receipt: this one is mentioned there, unless a block took it too, and
+            // no earlier. Of a recovery whose nonce is not known, its block's time has to tell.
+            var nonceKnown = noted is { NonceAfter: > 0 } && noted.Height >= (chain?.Height ?? 0);
+            if (sent != null && (nonceKnown || sent.SignedAt > (chain?.Timestamp ?? 0))
+                && (noted?.TakenSince(sent) != true || (Globals.MemBlocks.TryGetValue(sent.Id, out var takenAt) && takenAt >= noted.Height))) return View(sent, page, rows);
             if (chain != null && (noted == null || noted.Height < chain.Height))
                 return View(new RecoveryReceipt { Reserve = chain.Reserve, Recovery = chain.Recovery, Height = chain.Height }, page, rows, sent); // from another node, or from before this one followed it
             return (noted ?? rows.FirstOrDefault()) is { } latest ? View(latest, page, rows, sent) : null;
@@ -240,7 +243,7 @@ namespace VerifiedXCore.Services
         /// The same, or it cannot be told: its time is over, and a block took something of the reserve's since it was sent, besides the
         /// Recover()s this node noted (<paramref name="all"/>: those of the reserve). Each transaction a block takes of it counts its nonce up by one.
         /// </summary>
-        private static bool MayBeTaken(RecoveryReceipt r, List<RecoveryReceipt> all) => TakenUnnoted(r) || (r.Height == 0 && Dead(r) && NonceOf(r.Reserve) - r.NonceBefore > all.Count(other => other.TakenSince(r)));
+        private static bool MayBeTaken(RecoveryReceipt r, List<RecoveryReceipt> all) => TakenUnnoted(r) || (r.Height == 0 && Dead(r) && NonceOf(r.Reserve) - r.NonceBefore > all.Count(other => other.MovedTheNonceSince(r)));
 
         /// <param name="all">Those of the reserve, when it was asked for by its address.</param>
         /// <param name="sent">Another that was sent from here, and that no block is known to have taken.</param>

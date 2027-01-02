@@ -572,7 +572,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two were sent, and then a block was taken back in which the reserve had called a payment back: its nonce is one less again. A block
-        /// then takes the first, which leaves the reserve at the nonce the second was sent at, and the address shows the first all the same.
+        /// then takes the first, which leaves the reserve at the nonce the second was sent at, and the address shows the first all the same. What a
+        /// block took of the reserve's besides is no less unknown for it.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -594,6 +595,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal((first.Hash, "Complete"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
             Assert.Contains($"({second.Hash}). It is not in a block", (string?)receipt["Message"]);
             Assert.Contains($"({first.Hash})", (string?)(await ReceiptOf(second.Hash))["Message"]);
+            Globals.LastBlock = new Block { Height = Globals.LastBlock.Height, Hash = Globals.LastBlock.Hash, Timestamp = second.Timestamp + 1_000 };
+            Assert.Equal("NotInBlock", (string?)(await ReceiptOf(second.Hash))["Status"]);
+            Nonce(2);
+            Assert.Equal("Unknown", (string?)(await ReceiptOf(second.Hash))["Status"]);
+            Assert.Equal(first.Hash, (string?)(await ReceiptOf(reserve.Address))["Hash"]);
         });
 
         /// <summary>An old block applied again, whose Recover() is older than those that are kept of another wallet's reserve: nothing of it is kept.</summary>
@@ -602,7 +608,7 @@ namespace VerifiedXCore.Tests
         {
             var old = await reserve.Sends();
             for (var i = 1; i <= RecoveryReceipt.KeptOfOthers; i++)
-                RecoveryReceipt.InBlock($"{i:x64}", reserve.Address, reserve.Info.RecoveryAddress, reserve.Height + 100 + i, "b", signedAt: i, ownReserve: false, nonceAfter: i, blockTime: i);
+                RecoveryReceipt.InBlock($"{i:x64}", reserve.Address, reserve.Info.RecoveryAddress, reserve.Height + 100 + i, "b", signedAt: i, ownReserve: false, nonceAfter: i);
             await reserve.Mined(old);
             await reserve.ToTheEnd();
             Assert.Equal(reserve.Info.RecoveryAddress, SmartContractStateTrei.GetSmartContractState(Nft)!.OwnerAddress);
@@ -611,14 +617,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(RecoveryReceipt.KeptOfOthers, RecoveryReceipt.OfReserve(reserve.Address).Count);
         });
 
-        /// <summary>A later one that was sent once the first was complete is the latest, as its owner knows of the first; and the first again when no block takes it.</summary>
+        /// <summary>
+        /// A later one that was sent once the first was complete is the latest, as its owner knows of the first; and the first again when no block
+        /// takes it. So it is where the first one's block has a time ahead of this node's clock, as far as a block may have.
+        /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task OneSentAfterAnotherWasComplete_IsShownByTheAddress(bool raw) => await WithAReserve(raw, async reserve =>
+        [InlineData(false, false, 0)]
+        [InlineData(true, false, 0)]
+        [InlineData(false, false, BlockValidatorService.FutureBlockAllowanceSeconds)]
+        [InlineData(true, false, BlockValidatorService.FutureBlockAllowanceSeconds)]
+        [InlineData(false, true, BlockValidatorService.FutureBlockAllowanceSeconds)]
+        [InlineData(true, true, BlockValidatorService.FutureBlockAllowanceSeconds)]
+        public async Task OneSentAfterAnotherWasComplete_IsShownByTheAddress(bool raw, bool inOneBlock, int ahead) => await WithAReserve(raw, async reserve =>
         {
+            if (inOneBlock) Globals.BlockWriteLimitHeight = long.MaxValue;
             var first = await reserve.Sends();
-            await reserve.Mined(first);
+            await reserve.MinedAt(TimeUtil.GetTime() + ahead, first);
             await reserve.ToTheEnd();
             var row = Row(reserve.Address);
             row.Balance = 0.01M;
@@ -632,6 +646,14 @@ namespace VerifiedXCore.Tests
             receipt = await ReceiptOf(reserve.Address);
             Assert.Equal((first.Hash, "Complete"), ((string?)receipt["Hash"], (string?)receipt["Status"]));
             Assert.Contains("Send another one.", (string?)(await ReceiptOf(second.Hash))["Message"]);
+
+            // A block took one more of the reserve's: the first is no explanation of it, as the second was sent after it.
+            row = Row(reserve.Address);
+            row.Nonce++;
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            receipt = await ReceiptOf(second.Hash);
+            Assert.Equal("Unknown", (string?)receipt["Status"]);
+            Assert.DoesNotContain(first.Hash, (string?)receipt["Message"]);
         });
 
         /// <summary>
@@ -739,7 +761,7 @@ namespace VerifiedXCore.Tests
         {
             var hash = new string('7', 64);
             BlockchainData.GetBlocks().InsertSafe(new Block { Height = 5, Hash = "b5", Transactions = new List<Transaction>() });
-            RecoveryReceipt.InBlock(hash, _reserve, _recoveryAddress, 5, "b5", signedAt: 1, ownReserve: true, nonceAfter: 1, blockTime: 1);
+            RecoveryReceipt.InBlock(hash, _reserve, _recoveryAddress, 5, "b5", signedAt: 1, ownReserve: true, nonceAfter: 1);
             RecoveryReceiptPart.Keep(hash, 5, "b5", "", "4|", Enumerable.Range(0, RecoveryReceipts.NotMovedPageSize + 10)
                 .Select(i => RecoveryItem.Of(RecoveryItem.Kinds.WaitingPayment, $"{i:x64}", 1M, RecoveryItem.Outcomes.ToPayee))
                 .Append(RecoveryItem.Of(RecoveryItem.Kinds.Token, "t:1", 5M, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.RecoveryAddressFull)).ToList());
@@ -781,7 +803,7 @@ namespace VerifiedXCore.Tests
             {
                 RecoveryReceipt.Sent($"{i:x64}", _reserve, _recoveryAddress, nonceBefore: 0, signedAt: i, now: i, deadBefore: 0);
                 RecoveryReceiptPart.Keep($"{i:x64}", i, $"b{i}", "", "4|", new List<RecoveryItem> { RecoveryItem.Of(RecoveryItem.Kinds.Vfx, "", 1M) });
-                RecoveryReceipt.InBlock($"{i:x64}", _reserve, _recoveryAddress, i, $"b{i}", signedAt: i, own, nonceAfter: i, blockTime: i);
+                RecoveryReceipt.InBlock($"{i:x64}", _reserve, _recoveryAddress, i, $"b{i}", signedAt: i, own, nonceAfter: i);
             }
             var kept = own ? 2 * RecoveryReceipt.KeptOfOthers : RecoveryReceipt.KeptOfOthers;
             Assert.Equal(kept, RecoveryReceipt.OfReserve(_reserve).Count);

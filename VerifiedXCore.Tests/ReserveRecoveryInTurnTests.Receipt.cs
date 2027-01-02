@@ -218,7 +218,7 @@ namespace VerifiedXCore.Tests
             var sent = Recover(Reserve, Recovery);
             sent.Timestamp = TimeUtil.GetTime();
             RecoveryReceipts.Sent(sent, RecoveryReceipts.NonceBefore(sent));
-            RecoveryReceipt.InBlock(sent.Hash, Reserve, Recovery, tip.Height, tip.Hash, sent.Timestamp, ownReserve: true, nonceAfter: 1, blockTime: sent.Timestamp);
+            RecoveryReceipt.InBlock(sent.Hash, Reserve, Recovery, tip.Height, tip.Hash, sent.Timestamp, ownReserve: true, nonceAfter: 1);
             RecoveryReceipts.ForgetAbove(tip.Height - 1);
             Assert.Equal("NotInBlock", (string?)(await Receipt(sent.Hash))["Status"]);
         }
