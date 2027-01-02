@@ -176,31 +176,9 @@ namespace VerifiedXCore.Models
                 {
                     adnrTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(adnrTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        using var send = NodeShutdown.BeginSend();
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
-                    }
-                    else if (account.IsValidating)
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(adnrTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
+                        return (null, TransactionData.NotSentMessage(adnrTx, notSent));
                     }
 
                     return (adnrTx, "Success");
@@ -280,32 +258,9 @@ namespace VerifiedXCore.Models
                 {
                     adnrTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(adnrTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        using var send = NodeShutdown.BeginSend();
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
-                                                              
-                    }
-                    else if (account.IsValidating)
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(adnrTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
+                        return (null, TransactionData.NotSentMessage(adnrTx, notSent));
                     }
                     return (adnrTx, "Success");
                 }
@@ -384,34 +339,9 @@ namespace VerifiedXCore.Models
                 {
                     adnrTx.TransactionStatus = TransactionStatus.Pending;
 
-                    if (account.IsValidating == true && (account.Balance - (adnrTx.Fee + adnrTx.Amount) < ValidatorService.ValidatorRequiredAmount()))
+                    if (await WalletService.SendTransaction(adnrTx, account) is { } notSent)
                     {
-                        var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == adnrTx.FromAddress.ToLower());
-                        using var send = NodeShutdown.BeginSend();
-                        ValidatorService.StopValidating(validator);
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
-                                                              //await P2PValidatorClient.SendTXMempool(txRequest);
-                                                              //add method to send to nearest validators too
-                                                              //}
-                    }
-                    else if (account.IsValidating)
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PValidatorClient.SendTXMempool(adnrTx);//send directly to adjs
-                    }
-                    else
-                    {
-                        using var send = NodeShutdown.BeginSend();
-                        await TransactionData.AddToPool(adnrTx);
-                        await TransactionData.AddTxToWallet(adnrTx, true);
-                        await AccountData.UpdateLocalBalance(adnrTx.FromAddress, (adnrTx.Fee + adnrTx.Amount));
-                        await P2PClient.SendTXMempool(adnrTx);//send out to mempool
+                        return (null, TransactionData.NotSentMessage(adnrTx, notSent));
                     }
                     return (adnrTx, "Success");
                 }

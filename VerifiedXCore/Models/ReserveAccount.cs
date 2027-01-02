@@ -975,7 +975,8 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    if (await WalletService.SendReserveTransaction(tx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(tx, notSent));
 
                     return (tx, "");
                 }
@@ -1156,7 +1157,7 @@ namespace VerifiedXCore.Models
                     tx.TransactionStatus = TransactionStatus.Pending;
 
                     // Of two made at the same moment both were rated with neither waiting: the mempool takes one of them.
-                    if (!await WalletService.SendReserveTransaction(tx, account, onlyIfPooled: true))
+                    if (await WalletService.SendReserveTransaction(tx, account) != null)
                         return (null, NotSent("This node's mempool did not take it."));
 
                     return (tx, "");
@@ -1234,7 +1235,8 @@ namespace VerifiedXCore.Models
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    if (await WalletService.SendReserveTransaction(tx, account) is { } notSent)
+                        return (null, TransactionData.NotSentMessage(tx, notSent));
 
                     return (tx, "");
                 }

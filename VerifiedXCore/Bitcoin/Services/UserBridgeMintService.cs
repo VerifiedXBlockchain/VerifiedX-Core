@@ -91,6 +91,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     MintContract = BaseBridgeService.ContractAddress,
                 };
                 BridgeLockRecord.Save(record);
+                BridgeLockRecord.MarkIfAlreadyApplied(record);
 
                 // Fire and forget: background task to wait for confirmation, collect sigs, submit mint
                 var mintAfterLock = MintAfterLockForTests ?? WaitCollectAndMint;
@@ -970,6 +971,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     record.Status = BridgeLockStatus.Locked;
                     record.ErrorMessage = null;
                     BridgeLockRecord.Save(record);
+                    BridgeLockRecord.MarkIfAlreadyApplied(record);
                     HolderRetries(lockId);
 
                     LogUtility.Log($"[UserBridgeMint] ForceRetry CaseB: Lock TX re-broadcast for {lockId}, newTxHash={lockResult.TxHashOrError}",

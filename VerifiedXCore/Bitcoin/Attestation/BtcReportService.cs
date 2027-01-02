@@ -920,14 +920,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Judges the transaction as any node will, and puts it in the mempool and on the network.</summary>
-        internal static async Task<(bool Ok, string Why)> SubmitAsync(Transaction tx)
+        /// <param name="waitForAPeer">For a submission a wallet endpoint answers (an exit control, an owner's re-key): not
+        /// sent when this node's mempool does not take it, and waits for the peers' answers (TransactionData.RelayOwn).
+        /// The background reports leave it false: their loop sends again what did not arrive.</param>
+        internal static async Task<(bool Ok, string Why)> SubmitAsync(Transaction tx, bool waitForAPeer = false)
         {
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
             if (!ok) return (false, why);
             tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
-            await TransactionData.AddToPool(tx);
-            await P2PClient.SendTXMempool(tx);
-            return (true, "");
+            var pooled = await TransactionData.AddToPool(tx);
+            if (!waitForAPeer)
+            {
+                await P2PClient.SendTXMempool(tx);
+                return (true, "");
+            }
+            return await TransactionData.RelayOwn(tx, pooled) is { } notSent ? (false, TransactionData.NotSentMessage(tx, notSent)) : (true, "");
         }
 
         private static void Forget()

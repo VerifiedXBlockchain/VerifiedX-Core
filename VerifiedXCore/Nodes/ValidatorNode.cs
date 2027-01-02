@@ -33,6 +33,12 @@ namespace VerifiedXCore.Nodes
         // HAL-16 Fix: Throttle concurrent broadcasts to prevent thread pool exhaustion
         // Limits to 5 concurrent broadcasts (50 max SignalR connections if 10 validators)
         private static SemaphoreSlim BroadcastSemaphore = new SemaphoreSlim(5, 5);
+
+        /// <summary>Takes one of the HAL-16 broadcast slots for a relay to the validators that waits for their answers
+        /// (P2PClient.SendTXMempoolAndHear); give it back with <see cref="ReleaseBroadcastSlot"/>.</summary>
+        internal static Task TakeBroadcastSlot(CancellationToken cancel) => BroadcastSemaphore.WaitAsync(cancel);
+
+        internal static void ReleaseBroadcastSlot() => BroadcastSemaphore.Release();
         
         private static ConcurrentBag<(string, long, string)> ValidatorApprovalBag = new ConcurrentBag<(string, long, string)>();
         const int PROOF_COLLECTION_TIME = 7000; // 7 seconds

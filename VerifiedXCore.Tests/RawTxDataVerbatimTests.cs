@@ -53,6 +53,9 @@ namespace VerifiedXCore.Tests
             new object[] { "[ \"memo\" , 1.0 ]" },                                  // array with spaces
         };
 
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
+
         public RawTxDataVerbatimTests()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), $"rawverb_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
@@ -72,6 +75,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             Startup.APIEnabled = _priorApiEnabled;
             Globals.APIToken = _priorToken;
             try { DbContext.CloseDB(); } catch { }

@@ -238,7 +238,7 @@ namespace VerifiedXCore.Tests
             var answer = await Endpoint();
 
             var message = (string)answer["Message"]!;
-            Assert.EndsWith("It waits in this node's mempool only.", message);
+            Assert.EndsWith($"{TransactionData.WaitsHereWords}.", message);
             Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == _address && x.TransactionType == TransactionType.RESERVE));
         }
 

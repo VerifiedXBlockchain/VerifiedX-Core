@@ -14,6 +14,7 @@ using VerifiedXCore.Bitcoin.Controllers;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
+using VerifiedXCore.P2P;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -61,6 +62,9 @@ namespace VerifiedXCore.Tests
         /// <summary>Each mint this node started after a lock: the lock and the Base address it sends mintWithProof from.</summary>
         private readonly List<(string LockId, string From)> _mintsStarted = new();
         private readonly SemaphoreSlim _mintStarted = new(0);
+
+        /// <summary>A peer takes what this node sends: what it relays is not what these tests check.</summary>
+        private readonly PeersTakeEverySend _peers = new();
 
         public BaseMintReadinessTests()
         {
@@ -121,6 +125,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
+            _peers.Dispose();
             NodeHttp.PeerHandlerForTests = _priorHandler;
             BaseBridgeService.EthBalanceForTests = null;
             UserBridgeMintService.MintAfterLockForTests = null;
@@ -356,6 +361,48 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
             Assert.Equal(0, _nodes.Asked);
             Assert.Empty(_mintsStarted);
+        }
+
+        /// <summary>
+        /// A lock no peer took, every peer refusing it or none answering in time, waits in the mempool, which sends it again:
+        /// it is recorded and minted as any lock (nothing of it is taken back because of the peers' answers).
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ALockNoPeerTook_IsRecorded_AsItWaitsInTheMempool(bool everyPeerRefused)
+        {
+            TransactionData.HearPeers = _ => Task.FromResult(everyPeerRefused ? new P2PClient.RelayAnswers(0, 3, 0) : new P2PClient.RelayAnswers(0, 1, 2));
+
+            var answer = await BridgeToBase();
+
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            Assert.Equal(1, Pooled());
+            Assert.NotNull(BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!));
+        }
+
+        /// <summary>
+        /// A block carries the lock while its send waits for the peers, before its record exists: the record saved afterwards
+        /// is marked confirmed with the chain's height, so the mint recovery finds it and the lock is not counted twice.
+        /// </summary>
+        [Fact]
+        public async Task ALockAppliedWhileItsSendWaits_HasItsRecordMarkedConfirmed()
+        {
+            TransactionData.HearPeers = tx =>
+            {
+                var data = JObject.Parse(tx.Data);
+                Assert.Equal(VBTCBridgeLockState.LockInsert.Inserted, VBTCBridgeLockState.InsertFromLockTx(tx, (string)data["ContractUID"]!, (string)data["LockId"]!,
+                    (decimal)data["Amount"]!, (long)data["AmountSats"]!, (string)data["EvmDestination"]!, 777));
+                return Task.FromResult(new P2PClient.RelayAnswers(0, 0, 1));
+            };
+
+            var answer = await BridgeToBase();
+
+            Assert.True(answer.Value<bool>("Success"), answer.ToString());
+            var record = BridgeLockRecord.GetByLockId(answer.Value<string>("LockId")!)!;
+            Assert.True(record.VfxLockConfirmedOnChain);
+            Assert.Equal(777, record.VfxLockBlockHeight);
+            Assert.Equal(0M, BridgeLockRecord.GetLockedAmount(_holder.Address, Vault));
         }
 
         // ── The REST route bridges as the wallet route does ─────────────────────────────────────────────────
