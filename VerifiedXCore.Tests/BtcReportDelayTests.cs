@@ -269,7 +269,7 @@ namespace VerifiedXCore.Tests
             var vault = await FundedVault();
             _heard.Tip(Through + BtcAttestRules.QuietBlocks + Late + 50);
             var reported = Tip;
-            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = reported, Hash = $"stored-{reported}", Timestamp = TimeUtil.GetTime() - 5 * 3600 - 60, Transactions = new List<VfxTx>() });
+            Store(reported, 5 * 3600 + 60);
             await AdvanceTo(reported + 3);
             var meta = BtcAttestStore.GetMeta()!;
             meta.LastModifiedHeight = Tip;
@@ -277,17 +277,53 @@ namespace VerifiedXCore.Tests
 
             var synced = Globals.LastBlock;
             Globals.LastBlock = new VfxBlock { Height = synced.Height, Hash = synced.Hash, Timestamp = TimeUtil.GetTime() - 600 };
-            foreach (var said in new[] { await Network(), await Vault(vault.Uid) })
+            foreach (var restarted in new[] { false, true })
             {
-                CannotTell(said, "last VFX block is 10 minutes old");
-                Assert.EndsWith(" and is 5 hours old.", (string)said["Warning"]!);
-                Assert.Equal((reported, 5), ((long)said["LastReportVfxHeight"]!, (long)said["LastReportAgeHours"]!));
+                if (restarted) BtcReportDelay.ForgetCoveredForTests();
+                foreach (var said in new[] { await Network(), await Vault(vault.Uid) })
+                {
+                    CannotTell(said, "last VFX block is 10 minutes old");
+                    Assert.EndsWith(" and is 5 hours old.", (string)said["Warning"]!);
+                    Assert.Equal((reported, 5), ((long)said["LastReportVfxHeight"]!, (long)said["LastReportAgeHours"]!));
+                }
             }
             Globals.LastBlock = synced;
             Globals.IsChainSynced = false;
             CannotTell(await Network(), "still catching up");
             Globals.IsChainSynced = true;
             Assert.Equal(BtcReportDelay.Delayed, (string)(await Network())["Status"]!);
+        }
+
+        private static void Store(long height, long secondsOld) =>
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = height, Hash = $"stored-{height}", Timestamp = TimeUtil.GetTime() - secondsOld, Transactions = new List<VfxTx>() });
+
+        /// <summary>The last report is as old as the part that completed it, and a report that only replaces Bitcoin's headers does not make it younger.</summary>
+        [Fact]
+        public async Task TheLastReport_IsAsOldAsItsLastPart()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1);
+            var at = _btc.Mine(Enumerable.Range(0, 450).Select(i => Pay(vault.Script, 1_000 + i)).ToArray());
+            _btc.MineEmpty(BtcAttestRules.Depth);
+            var parts = BtcBlockScanner.BuildForward(_btc.Block(at), at, _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, at + BtcAttestRules.Depth), 0);
+            Assert.True(parts.Count >= 2, $"expected several parts, got {parts.Count}");
+            _heard.Tip(at + 10);
+
+            await Mine(Signed(parts[0]));
+            Store(Tip, 5 * 3600 + 60);
+            foreach (var part in parts.Skip(1)) await Mine(Signed(part));
+            var completed = Tip;
+            Store(completed, 2 * 3600 + 60);
+            Assert.Equal(at, Through);
+            var said = await Network();
+            Assert.Equal((completed, 2), ((long)said["LastReportVfxHeight"]!, (long)said["LastReportAgeHours"]!));
+
+            var heavier = _btc.ForkAfter(at + 1);
+            heavier.MineEmpty(BtcAttestRules.Depth);
+            await Mine(Signed(BtcBlockScanner.BuildHeaderReplacement(at + 1, heavier.HeaderHexes(at + 2, heavier.Tip), 0)));
+            Store(Tip, 60);
+            said = await Network();
+            Assert.Equal((at, completed, 2), ((long)said["LastVerifiedBitcoinHeight"]!, (long)said["LastReportVfxHeight"]!, (long)said["LastReportAgeHours"]!));
         }
 
         /// <summary>No server has named a block, or it was long ago, or the block named tells nothing of now: this node cannot tell, which is another thing than a delay.</summary>

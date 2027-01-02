@@ -72,6 +72,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private enum Of { Network, Vault, Withdrawal, Exit }
 
+        private sealed record Coverage(long Through, long VfxHeight);
+        private static volatile Coverage? _covered;
+
+        /// <summary>A report applied in this VFX block took the coverage on to this Bitcoin block. Kept in memory alone, for showing how old the last report is.</summary>
+        internal static void NoteCovered(long through, long vfxHeight) => _covered = new(through, vfxHeight);
+        internal static void ForgetCoveredForTests() => _covered = null;
+
         /// <summary>The network's reports. Null while the chain has no view of Bitcoin.</summary>
         public static Answer? Network() => Guarded(() => Look.Take()?.About(Of.Network, Array.Empty<string>(), null));
 
@@ -131,10 +138,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (BtcAttestStore.GetMeta() is not { } meta) return null;
                 var look = new Look { _meta = meta };
 
-                // The report that made the last verified block so also brought the headers that bury it. (The row of the chain's view itself is written for other things too.)
-                var header = BtcAttestStore.Db.GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers).FindById(Math.Min(meta.EventsThroughHeight + BtcAttestRules.Depth, meta.TipHeight));
-                look._reportHeight = header?.AttestedAtVfxHeight;
-                look._reportTime = header == null ? null : BlockchainData.StoredBlockTimeAt(header.AttestedAtVfxHeight);
+                // As the report was applied. Since a start with none so far: when the headers that bury the last verified block came, which is with its report, or with the
+                // first part of one in parts. (The row of the chain's view itself is written for other things too.)
+                look._reportHeight = _covered is { } covered && covered.Through == meta.EventsThroughHeight ? covered.VfxHeight
+                    : BtcAttestStore.Db.GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers).FindById(Math.Min(meta.EventsThroughHeight + BtcAttestRules.Depth, meta.TipHeight))?.AttestedAtVfxHeight;
+                look._reportTime = look._reportHeight is { } at ? BlockchainData.StoredBlockTimeAt(at) : null;
                 look._reportAgeHours = look._reportTime is { } time ? Math.Max(0, TimeUtil.GetTime() - time) / 3600 : null;
 
                 var own = BtcReportService.LastLook;
