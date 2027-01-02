@@ -503,6 +503,7 @@ namespace VerifiedXCore.Data
             // its contract bodies alike (a transaction's own judgment opens its own).
             using var noRequestBudget = Trillium.ContractReadScope.Suspend();
             using var room = StoreRoom.ForABlock(); // a query or write refused by a full store waits for room: the step is not run twice
+            RecoveryReceipts.BlockBegins(block);
             Globals.TreisUpdating = true;
             try
             {
@@ -557,11 +558,16 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {(refusals.StoreWasFull ? "a store of this node stayed full" : refusals.StoreFailed ? "a store of this node could not be read" : "this node was out of memory")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
+                if (applied)
+                {
+                    NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
+                    RecoveryReceipts.AppliedInFull();
+                }
                 return applied;
             }
             finally
             {
+                RecoveryReceipts.BlockEnds(); // throws nothing; here, as the scopes above count this node's faults no more
                 // AddBlock waits while this is set, so a throw anywhere in the apply must still clear it.
                 StateWriteContext.Clear();
                 Globals.TreisUpdating = false;
@@ -1350,6 +1356,7 @@ namespace VerifiedXCore.Data
                                                 }
                                                 recoveryAddress = recordedRecovery;
                                             }
+                                            RecoveryReceipts.Begins(tx, recoveryAddress, block.Height);
                                             if (block.Height >= Globals.BlockWriteLimitHeight)
                                             {
                                                 await StartRecovery(tx.FromAddress, recoveryAddress, block, RecoveryTokens.Read(jobj, block.Height).Named);
@@ -2097,9 +2104,48 @@ namespace VerifiedXCore.Data
         private static async Task MoveReserveBalancesDebitFirst(AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, string stateRoot,
             long height, LiteDB.ILiteCollection<AccountStateTrei> stDb, RecoveryTokens? named = null, bool keepLocked = false)
         {
+            if (BalancesToMove(rsrv, recovery, recoveryAddress, height, named) is not var (credit, tokens, left, items))
+            {
+                RecoveryReceipts.Note(RecoveryItem.Of(RecoveryItem.Kinds.Part, "", outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.SameAddress, name: "balances"));
+                return;
+            }
+
+            rsrv.Balance = 0.0M;
+            if (!keepLocked) rsrv.LockedBalance = 0.0M;
+            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
+            BeforeRecoveryCreditForTests?.Invoke();
+
+            if (recovery != null)
+            {
+                recovery.Balance += credit;
+                recovery.TokenAccounts = tokens;
+                await Written(stDb.UpdateSafeAsync(recovery), "_stateTreiRecovery");
+            }
+            else
+            {
+                var row = new AccountStateTrei { Key = recoveryAddress, Nonce = 0, Balance = credit, StateRoot = stateRoot };
+                if (tokens != null) row.TokenAccounts = tokens;
+                await Written(stDb.InsertSafeAsync(row), "acctStateTreiTo");
+            }
+            RecoveryReceipts.Note(items);
+            if (left.Count == 0) return;
+            RecoveryTokens.PutOnReserve(rsrv, left, height);
+            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
+        }
+
+        /// <summary>
+        /// What a recovery makes of the two rows' balances, for the block that applies it (<see cref="MoveReserveBalancesDebitFirst"/>, whose
+        /// rules these are) and for the preview of one (<see cref="PreviewRecovery"/>) alike: the VFX that moves, the token entries the
+        /// recovery address then has, those that left it, and for the owner what moves and what stays. Changes the entries of both rows in
+        /// memory and writes nothing. Null when the reserve is its own recovery address: nothing moves.
+        /// </summary>
+        private static (decimal Vfx, List<TokenAccount>? Tokens, List<TokenAccount> Left, List<RecoveryItem> Items)? BalancesToMove(
+            AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, long height, RecoveryTokens? named)
+        {
             if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)
-                || (height >= Globals.RecoverySameAccountHeight && recovery?.Id == rsrv.Id)) return;
-            var credit = rsrv.Balance;
+                || (height >= Globals.RecoverySameAccountHeight && recovery?.Id == rsrv.Id)) return null;
+            var had = TokensOf(rsrv).Select(t => (Token: t, t.Balance)).ToList();
+            var tooLarge = new HashSet<TokenAccount>(ReferenceEqualityComparer.Instance);
             List<TokenAccount>? tokens = recovery?.TokenAccounts;
             var left = new List<TokenAccount>();
             if (height >= Globals.PathAuditRulesHeight && rsrv.TokenAccounts?.Count > 0)
@@ -2121,7 +2167,7 @@ namespace VerifiedXCore.Data
                     {
                         // From RecoveryOverflowStaysHeight a sum past the largest amount leaves the token on the reserve: the
                         // throw stopped the whole recovery, the NFTs, token contracts and vBTC after it included.
-                        if (height >= Globals.RecoveryOverflowStaysHeight && !LedgerIntegrityRules.AddsWithoutOverflow(held.Balance, token.Balance)) continue;
+                        if (height >= Globals.RecoveryOverflowStaysHeight && !LedgerIntegrityRules.AddsWithoutOverflow(held.Balance, token.Balance)) { tooLarge.Add(token); continue; }
                         held.Balance += token.Balance;
                     }
                     else if (LedgerIntegrityRules.TokenAccountsHaveRoom(tokens, height))
@@ -2132,27 +2178,18 @@ namespace VerifiedXCore.Data
                 }
             }
 
-            rsrv.Balance = 0.0M;
-            if (!keepLocked) rsrv.LockedBalance = 0.0M;
-            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
-            BeforeRecoveryCreditForTests?.Invoke();
-
-            if (recovery != null)
-            {
-                recovery.Balance += credit;
-                recovery.TokenAccounts = tokens;
-                await Written(stDb.UpdateSafeAsync(recovery), "_stateTreiRecovery");
-            }
-            else
-            {
-                var row = new AccountStateTrei { Key = recoveryAddress, Nonce = 0, Balance = credit, StateRoot = stateRoot };
-                if (tokens != null) row.TokenAccounts = tokens;
-                await Written(stDb.InsertSafeAsync(row), "acctStateTreiTo");
-            }
-            if (left.Count == 0) return;
-            RecoveryTokens.PutOnReserve(rsrv, left, height);
-            await Written(stDb.UpdateSafeAsync(rsrv), "rsrvAccount");
+            var items = new List<RecoveryItem>();
+            if (rsrv.Balance > 0M) items.Add(RecoveryItem.Of(RecoveryItem.Kinds.Vfx, "", rsrv.Balance));
+            items.AddRange(had.Select(t => t.Token.Balance == 0M ? TokenItem(t.Token, t.Balance) : TokenItem(t.Token, t.Balance, RecoveryItem.Outcomes.Stayed,
+                left.Any(l => l.SmartContractUID == t.Token.SmartContractUID) ? RecoveryItem.Reasons.NamedToLeave
+                : tooLarge.Contains(t.Token) ? RecoveryItem.Reasons.SumTooLarge : RecoveryItem.Reasons.RecoveryAddressFull)));
+            items.AddRange(left.Select(l => TokenItem(l, l.Balance, RecoveryItem.Outcomes.ToReserve)));
+            return (rsrv.Balance, tokens, left, items);
         }
+
+        private static IEnumerable<TokenAccount> TokensOf(AccountStateTrei row) => (row.TokenAccounts ?? new()).Where(t => t != null && t.Balance > 0M);
+        private static RecoveryItem TokenItem(TokenAccount t, decimal amount, RecoveryItem.Outcomes outcome = RecoveryItem.Outcomes.Moved, RecoveryItem.Reasons reason = RecoveryItem.Reasons.None) =>
+            RecoveryItem.Of(RecoveryItem.Kinds.Token, t.SmartContractUID, amount, outcome, reason, t.TokenName, t.TokenTicker);
 
         /// <summary>
         /// From VaultAccountingV3Height a recovery does not hand over a watched vault holding more young deposits than the usual
@@ -2180,6 +2217,7 @@ namespace VerifiedXCore.Data
             };
             if (!ReserveTransactions.SaveReserveTx(handover))
                 NoteApplyStepFailed(height, new System.IO.IOException($"The recovery's handover row of vault {sc.SmartContractUID} was not written on this node."));
+            RecoveryReceipts.Note(ContractItem(sc).As(RecoveryItem.Outcomes.WaitsForHandover));
             LogUtility.Log($"Recover() from {from}: vault {sc.SmartContractUID} holds {young} sats of young deposits; locked to {recovery}, handed over once they are buried.", "StateData.RecoverReserveAccountTx()");
             return true;
         }
@@ -2330,6 +2368,7 @@ namespace VerifiedXCore.Data
                                 scStateTrei.IsLocked = false;
                                 await WriteContractStateAsync(scDb, scStateTrei);
                                 RecordFollowsOwner(scUID, recoveryAddress, height);
+                                RecoveryReceipts.Note(ContractItem(scStateTrei));
                             }
 
                         }
@@ -2352,7 +2391,8 @@ namespace VerifiedXCore.Data
                         if (!string.IsNullOrEmpty(vbtcScUID) && vbtcAmount.HasValue && vbtcAmount.Value > 0
                             && (height < Globals.PathAuditRulesHeight || DeferredVbtcTransferStillCovered(vbtcScUID, rTX.FromAddress, vbtcAmount.Value, height)))
                         {
-                            ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash);
+                            if (ApplyVBTCV2LedgerPair(vbtcScUID, rTX.FromAddress, recoveryAddress, vbtcAmount.Value, rTX.Hash))
+                                RecoveryReceipts.Note(RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, vbtcScUID, vbtcAmount.Value));
                         }
                     }
                 }
@@ -2372,6 +2412,7 @@ namespace VerifiedXCore.Data
                 if (rtxDb != null)
                     await Written(rtxDb.UpdateSafeAsync(rTX), "rTX");
             }
+            RecoveryReceipts.Note(RecoveryItem.Of(rTX));
 
             await TransactionData.UpdateTxStatusForAllByHash(rTX.Hash, TransactionStatus.Recovered);
         }
@@ -2396,13 +2437,14 @@ namespace VerifiedXCore.Data
                         // is left to settle, as a call-back of it is refused: Recover() took it back a block late, or across a
                         // halt, from a payee that had waited for it (fifth review, round 29).
                         if (height >= Globals.PathAuditRulesHeight && blockTimestamp > 0)
-                            // Left only when its settlement is judged by the same rules (still covered, still stands): a row that
+                        {
+                            // (TakenBackAtOnce.) Left only when its settlement is judged by the same rules (still covered, still stands): a row that
                             // fell due just before the activation block, settling under the older rules, was paid to its payee
                             // after the sweep below had moved the vBTC behind it (round 30).
                             // From SignedReserveWaitHeight what still waits is the reserve's (TakesBack).
-                            pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
-                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)
-                                || (height >= Globals.SignedReserveWaitHeight && !x.Hash.StartsWith(HandoverHash, StringComparison.Ordinal))).ToList();
+                            RecoveryReceipts.Note(pendingTXList.Where(x => x.TransactionType == TransactionType.TX && !TakenBackAtOnce(x, height, blockTimestamp)).Select(x => RecoveryItem.Of(x).As(RecoveryItem.Outcomes.ToPayee)));
+                            pendingTXList = pendingTXList.Where(x => TakenBackAtOnce(x, height, blockTimestamp)).ToList();
+                        }
                     
                         using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
@@ -2418,6 +2460,7 @@ namespace VerifiedXCore.Data
                         await MoveReserveBalancesDebitFirst(rsrvAccount, _stateTreiRecovery, _recoveryAddress!, stateRoot, height, stDb, named);
                     else
                     {
+                        var whole = MovesWhole(rsrvAccount, height);
 
                         if (_stateTreiRecovery != null)
                         {
@@ -2464,6 +2507,7 @@ namespace VerifiedXCore.Data
                         rsrvAccount.LockedBalance = 0.0M;
 
                         await Written(stDb.UpdateSafeAsync(rsrvAccount), "rsrvAccount");
+                        RecoveryReceipts.Note(whole);
                     }
                 }
                 catch (Exception ex) when (height >= Globals.RecoveryOverflowStaysHeight && IsTransactionDataFault(ex)) { NoteApplyStepFailed(height, ex); RecoverPartFailed(_fromAddress, "balances", ex); }
@@ -2486,6 +2530,7 @@ namespace VerifiedXCore.Data
                                 sc.IsLocked = false;
                                 await WriteContractStateAsync(_scDb, sc);
                                 RecordFollowsOwner(sc.SmartContractUID, _recoveryAddress, height);
+                                RecoveryReceipts.Note(ContractItem(sc));
                             }
                         }
                     }
@@ -2501,6 +2546,7 @@ namespace VerifiedXCore.Data
                             {
                                 token.TokenDetails!.ContractOwner = _recoveryAddress;
                                 await WriteContractStateAsync(_scDb, token);
+                                RecoveryReceipts.Note(ContractItem(token, ownership: true));
                             }
                         }
                     }
@@ -2526,13 +2572,15 @@ namespace VerifiedXCore.Data
 
                                     if (net > 0)
                                     {
-                                        ApplyVBTCV2LedgerPair(sc.SmartContractUID, _fromAddress, _recoveryAddress, net, $"RECOVERY:{_fromAddress}");
+                                        RecoveryReceipts.Note(PositionItem(sc.SmartContractUID, net,
+                                            ApplyVBTCV2LedgerPair(sc.SmartContractUID, _fromAddress, _recoveryAddress, net, $"RECOVERY:{_fromAddress}")));
                                     }
                                 }
                                 catch (Exception ex)
                                 {
                                     NoteApplyStepFailed(height, ex);
                                     ErrorLogUtility.LogError($"Recover failed to sweep vBTC balance on {sc.SmartContractUID}: {ex.Message}", "StateData.RecoverReserveAccountTx()");
+                                    RecoveryReceipts.Note(RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, sc.SmartContractUID, outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.Failed));
                                 }
                             }
                         }
@@ -2541,10 +2589,48 @@ namespace VerifiedXCore.Data
                 }
 
             }
-            catch (Exception ex) { NoteApplyStepFailed(height, ex); } // a fault of this node's storage is flagged (fourth review, round 6)
+            catch (Exception ex)
+            {
+                NoteApplyStepFailed(height, ex); // a fault of this node's storage is flagged (fourth review, round 6)
+                RecoveryReceipts.Note(PartItem("everything after what is listed as moved", RecoveryItem.Reasons.Stopped));
+            }
         }
-        /// <summary>A part of a recovery that did not happen: logged, and the parts after it still run.</summary>
-        private static void RecoverPartFailed(string reserve, string part, Exception ex) =>
+
+        /// <summary>Whether a Recover() that moves everything in its own block takes this pending row back.</summary>
+        private static bool TakenBackAtOnce(ReserveTransactions row, long height, long blockTimestamp) =>
+            row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
+            || !PathAuditRulesAtTime(row.ConfirmTimestamp)
+            || (height >= Globals.SignedReserveWaitHeight && !row.Hash.StartsWith(HandoverHash, StringComparison.Ordinal));
+
+        /// <summary>The balances of a reserve below Globals.CsReportV3RulesHeight, for its owner: all move, the tokens from the path-audit rules on.</summary>
+        private static List<RecoveryItem> MovesWhole(AccountStateTrei rsrv, long height) =>
+            (rsrv.Balance > 0M ? new[] { RecoveryItem.Of(RecoveryItem.Kinds.Vfx, "", rsrv.Balance) } : Array.Empty<RecoveryItem>())
+                .Concat(TokensOf(rsrv).Select(t => height >= Globals.PathAuditRulesHeight ? TokenItem(t, t.Balance)
+                    : TokenItem(t, t.Balance, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.NotAtThatHeight))).ToList();
+
+        private static RecoveryItem ContractItem(SmartContractStateTrei sc, bool ownership = false) => RecoveryItem.Of(ownership ? RecoveryItem.Kinds.TokenOwnership : RecoveryItem.Kinds.Contract,
+            sc.SmartContractUID, name: sc.TokenDetails?.TokenName, ticker: sc.TokenDetails?.TokenTicker);
+
+        private static RecoveryItem PositionItem(string uid, decimal amount, bool moved) => moved ? RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, uid, amount)
+            : RecoveryItem.Of(RecoveryItem.Kinds.Vbtc, uid, amount, RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.Failed);
+
+        private static RecoveryItem PartItem(string part, RecoveryItem.Reasons reason = RecoveryItem.Reasons.Failed) =>
+            RecoveryItem.Of(RecoveryItem.Kinds.Part, "", outcome: RecoveryItem.Outcomes.Stayed, reason: reason, name: part);
+
+        /// <summary>The domain names on a reserve: one can be handed to it, and nothing takes it off again.</summary>
+        internal static List<RecoveryItem> NamesOn(string reserve) =>
+            Adnr.GetAdnr()!.Find(DbQuery.EQ(nameof(Adnr.Address), reserve)).Where(n => n.Address == reserve).Select(n => n.Name)
+                .Concat(Bitcoin.Models.BitcoinAdnr.GetBitcoinAdnr()!.Find(DbQuery.EQ(nameof(Bitcoin.Models.BitcoinAdnr.RBXAddress), reserve)).Where(n => n.RBXAddress == reserve).Select(n => n.Name))
+                .Select(name => RecoveryItem.Of(RecoveryItem.Kinds.DomainName, name, outcome: RecoveryItem.Outcomes.Stayed, reason: RecoveryItem.Reasons.NeverMoves)).ToList();
+
+        /// <summary>A part of a recovery that did not happen: logged, shown to the owner (<paramref name="what"/>, without one the whole part), and the parts after it still run.</summary>
+        private static void RecoverPartFailed(string reserve, string part, Exception ex, RecoveryItem? what = null)
+        {
+            LogPartFailed(reserve, part, ex);
+            RecoveryReceipts.Note(what?.As(RecoveryItem.Outcomes.Stayed, RecoveryItem.Reasons.Failed) ?? PartItem(part));
+        }
+
+        private static void LogPartFailed(string reserve, string part, Exception ex) =>
             ErrorLogUtility.LogError($"Recover() of {reserve}: its {part} did not move ({ex.GetType().Name}: {ex.Message}); the other parts went on.", "StateData.RecoverReserveAccountTx()");
 
         private static void AddNewDecShop(Transaction tx)
@@ -4446,7 +4532,8 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private static void ApplyVBTCV2LedgerPair(string scUID, string fromAddress, string toAddress, decimal amount, string txHash)
+        /// <returns>Whether it moved: the contract is there.</returns>
+        private static bool ApplyVBTCV2LedgerPair(string scUID, string fromAddress, string toAddress, decimal amount, string txHash)
         {
             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
 
@@ -4477,11 +4564,10 @@ namespace VerifiedXCore.Data
 
                 SCLogUtility.Log($"VBTC-TRACE [4-StateLedger]: vBTC V2 ledger pair applied: {amount} vBTC from {fromAddress} to {toAddress} in contract {scUID}. TX: {txHash}",
                     "StateData.ApplyVBTCV2LedgerPair()");
+                return true;
             }
-            else
-            {
-                ErrorLogUtility.LogError($"VBTC-TRACE [4-StateLedger]: vBTC V2 ledger pair failed: Contract not found - {scUID}. TX: {txHash}", "StateData.ApplyVBTCV2LedgerPair()");
-            }
+            ErrorLogUtility.LogError($"VBTC-TRACE [4-StateLedger]: vBTC V2 ledger pair failed: Contract not found - {scUID}. TX: {txHash}", "StateData.ApplyVBTCV2LedgerPair()");
+            return false;
         }
 
         /// <summary>
