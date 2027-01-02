@@ -534,7 +534,7 @@ namespace VerifiedXCore.Data
                 ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {why}.", "TransactionData.RelayOwn()");
                 return new OwnRelay(false, false, why, why);
             }
-            var answers = await HearPeers(transaction);
+            var answers = await HearAndRecord(transaction);
             if (answers.NoneTookReason() is not { } noneTook)
             {
                 // What was noted of an earlier send of it gives way, and whoever keeps that note finds out (TakenSince).
@@ -549,6 +549,32 @@ namespace VerifiedXCore.Data
             NoteNotRelayed(transaction.Hash, waitsInMempool: stillWaits, answers, leftTheMempool: !stillWaits);
             ErrorLogUtility.LogError($"Transaction {transaction.Hash} of {transaction.FromAddress}: {noneTook}. {(stillWaits ? WaitsHereWords : LeftTheMempoolWords)}.", "TransactionData.RelayOwn()");
             return new OwnRelay(false, stillWaits, null, noneTook);
+        }
+
+        /// <summary>The peers' answers, kept in the wallet's record of its sends (<see cref="SendRecord"/>), where they outlive the answer to this send.</summary>
+        private static async Task<VerifiedXCore.P2P.P2PClient.RelayAnswers> HearAndRecord(Transaction transaction)
+        {
+            SendRecord.Sending(transaction);
+            VerifiedXCore.P2P.P2PClient.RelayAnswers? answers = null;
+            try { return answers = await HearPeers(transaction); }
+            finally { SendRecord.Heard(transaction.Hash, answers); }
+        }
+
+        /// <summary>
+        /// Sends a transaction that waits in the mempool to the peers again. Of one that was sent from here and that no peer is known to have, the
+        /// answers are heard this time too, without holding up the caller: "only this node has it" ends once a peer takes it.
+        /// </summary>
+        internal static Task SendWaitingAgain(Transaction transaction)
+        {
+            if (!SendRecord.WaitsForAPeer(transaction.Hash)) return VerifiedXCore.P2P.P2PClient.SendTXMempool(transaction);
+            SafeTask.Forget(HearAgain(transaction), "TransactionData.SendWaitingAgain()");
+            return Task.CompletedTask;
+        }
+
+        private static async Task HearAgain(Transaction transaction)
+        {
+            var answers = await HearAndRecord(transaction);
+            if (answers.Took > 0 && NotRelayed.ContainsKey(transaction.Hash)) NotRelayed[transaction.Hash] = (null, Environment.TickCount64);
         }
 
         /// <summary>What a not-sent or not-relayed answer says of a transaction no peer took that waits in this node's
@@ -581,8 +607,9 @@ namespace VerifiedXCore.Data
         /// <summary>Notes a transaction that was made and not sent to any peer, for the answer of the request that made it: its id and <paramref name="why"/>.</summary>
         internal static void NoteNotSent(Transaction transaction, string why)
         {
-            if (!string.IsNullOrEmpty(transaction.Hash))
-                NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why.TrimEnd('.'));
+            if (string.IsNullOrEmpty(transaction.Hash)) return;
+            NoteNotRelayed(transaction.Hash, waitsInMempool: false, new VerifiedXCore.P2P.P2PClient.RelayAnswers(0, 0, 0), leftTheMempool: false, why.TrimEnd('.'));
+            SendRecord.NotSent(transaction, why.TrimEnd('.'));
         }
 
         private static void NoteNotRelayed(string hash, bool waitsInMempool, VerifiedXCore.P2P.P2PClient.RelayAnswers answers, bool leftTheMempool, string? whyNotPooled = null)

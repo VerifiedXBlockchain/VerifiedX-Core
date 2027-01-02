@@ -140,8 +140,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal("NotInBlock", (string?)(await ReceiptOf(reserve.Address))["Status"]);
             await reserve.Mined(recover);
             Assert.Equal("InProgress", (string?)(await ReceiptOf(reserve.Address))["Status"]);
+            // The look-up by hash says the same of it, apart from its block.
+            var at = reserve.Height - 1;
+            async Task<(string?, long?, string?, string?)> LookedUp()
+            {
+                var answer = JObject.Parse(await new TXV1Controller().GetTransactionStatus(recover.Hash, at));
+                return ((string?)answer["Status"], (long?)answer["Height"], (string?)answer["Outcome"]!["Kind"], (string?)answer["Outcome"]!["Status"]);
+            }
+            Assert.Equal(("InBlock", at, "Recovery", "InProgress"), await LookedUp());
             Assert.False((bool)(await Previewed(reserve.Address))["CanSend"]!);
             await reserve.ToTheEnd();
+            Assert.Equal(("InBlock", at, "Recovery", "Complete"), await LookedUp());
             var receipt = await ReceiptOf(recover.Hash);
             Assert.Equal(("Complete", 50M - recover.Fee, 4), ((string?)receipt["Status"], (decimal)receipt["VfxMoved"]!, receipt["Moved"]!.Count()));
             Assert.Empty(NotMoved(receipt));

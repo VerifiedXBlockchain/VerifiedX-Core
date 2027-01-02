@@ -428,6 +428,9 @@ namespace VerifiedXCore.Data
             // validator's address is public, and a zero-amount transaction costs one fee): read whole each block (round 34).
             transactions.EnsureIndexSafe(x => x.TransactionStatus, false);
 
+            try { SendRecord.EnsureIndexes(DB_Wallet); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Send record indexes: {ex.Message}", "DbContext.Initialize()"); }
+
             var aTrei = DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI);
             aTrei.EnsureIndexSafe(x => x.Key, false);
             aTrei.EnsureIndexSafe(x => x.LastModifiedHeight, false); //snapshot diff-copy queries

@@ -53,7 +53,7 @@ namespace VerifiedXCore.Controllers
             "TXV1.GetLocalTxByBlock", "TXV1.GetLocalTxBeforeBlock", "TXV1.GetLocalTxAfterBlock",
             "TXV1.GetLocalTxBeforeTimestamp", "TXV1.GetLocalTxAfterTimestamp", "TXV1.GetLocalTxByAddress",
             "TXV1.GetLocalTxByAddressLimit", "TXV1.GetLocalTxByAddressPaginated", "TXV1.GetAddressNonce",
-            "TXV1.GetNetworkTXByHash", "TXV1.GetNetworkTXByHashSafe", "TXV1.GetLocalADNRTX", "TXV1.ValidateSignature",
+            "TXV1.GetNetworkTXByHash", "TXV1.GetNetworkTXByHashSafe", "TXV1.GetTransactionStatus", "TXV1.GetLocalADNRTX", "TXV1.ValidateSignature",
             "TXV1.GetFortisBroadcastTx", "TXV1.GetRawTxFee", "TXV1.GetTxHash", "TXV1.VerifyRawTransaction",
             "TXV1.SendRawTransaction", "TXV1.GetNFTMintData", "TXV1.GetSCMintDeployData", "TXV1.GetNFTTransferData",
             "TXV1.GetNFTEvolveData", "TXV1.GetNFTBurnData",
